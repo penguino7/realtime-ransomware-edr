@@ -34,7 +34,7 @@ typedef struct _IRP_RECORD
     ULONG GroupId;                     // Định danh nhóm GID của cây tiến trình (4 bytes)
     UCHAR OperationType;               // Loại thao tác: OP_CREATE, OP_WRITE, OP_RENAME, OP_DELETE, OP_READ (1 byte)
     float ShannonEntropy;              // Độ hỗn loạn tính trên 64KB RAM khi đọc/ghi file: 0.0 -> 8.0 (4 bytes)
-    LARGE_INTEGER FileSize;            // Kích thước của file tính theo bytes (8 bytes)
+    LARGE_INTEGER DataLength;          // Số byte thực tế được đọc hoặc ghi trong I/O (IoStatus.Information) (8 bytes)
     LARGE_INTEGER Timestamp;           // Mốc thời gian hệ thống chuẩn Windows 100-nanosecond (8 bytes)
     WCHAR FilePath[MAX_PATH_CHARS];    // Đường dẫn file gốc bị tác động (520 bytes)
     WCHAR NewFilePath[MAX_PATH_CHARS]; // Đường dẫn mới (chỉ dùng khi đổi tên file / OP_RENAME) (520 bytes)
