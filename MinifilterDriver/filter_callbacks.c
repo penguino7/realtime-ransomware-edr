@@ -338,7 +338,7 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostCreate(
     PFILTER_IO_CONTEXT ctx = (PFILTER_IO_CONTEXT)CompletionContext;
     BOOLEAN isDir = FALSE;
     NTSTATUS status;
-    PFLT_FILE_NAME_INFORMATION tunneldNameInfo = NULL;
+    PFLT_FILE_NAME_INFORMATION tunneledNameInfo = NULL;
     UNREFERENCED_PARAMETER(Flags);
 
     // kiếm tra xem con trỏ ctx có bị rỗng ko
@@ -349,7 +349,7 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostCreate(
 
     status = FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &isDir);
 
-    if (NT_SUCCESS(status) && isDir)
+    if (!NT_SUCCESS(status) || isDir)
     {
         FilterFreeContext(ctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
@@ -358,11 +358,11 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostCreate(
     // chuẩn hóa lại tên dài nếu xảy ra file name tunneling
     if (ctx->NameInfo != NULL)
     {
-        status = FltGetTunneledName(Data, ctx->NameInfo, &tunneldNameInfo);
-        if (NT_SUCCESS(status) && tunneldNameInfo != NULL)
+        status = FltGetTunneledName(Data, ctx->NameInfo, &tunneledNameInfo);
+        if (NT_SUCCESS(status) && tunneledNameInfo != NULL)
         {
-            FilterCopyUnicodeString(&tunneldNameInfo->Name, ctx->Record.FilePath, MAX_PATH_CHARS);
-            FltReleaseFileNameInformation(tunneldNameInfo);
+            FilterCopyUnicodeString(&tunneledNameInfo->Name, ctx->Record.FilePath, MAX_PATH_CHARS);
+            FltReleaseFileNameInformation(tunneledNameInfo);
         }
     }
 
@@ -374,8 +374,8 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostCreate(
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
-// post create operation callback
 
+// post create operation callback
 static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -414,4 +414,84 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostCreate(
     }
 
     return reStatus;
+}
+
+// pre write operation callback
+
+static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreWrite(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Outptr_result_maybenull_ PVOID *CompletionContext)
+{
+    ULONG pid;
+    ULONG gid;
+    FLT_PREOP_CALLBACK_STATUS earlyStatus;
+    PFILTER_IO_CONTEXT ctx;
+    PUCHAR mappedBuf;
+    ULONG bufLen = 0;
+    ULONG sampleLen;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    *CompletionContext = NULL;
+
+    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
+    {
+        return earlyStatus;
+    }
+
+    if (Data->Iopb->Parameters.Write.Length == 0)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    ctx = FilterCreateIoContext(Data, pid, gid, OP_WRITE, FALSE);
+    if (ctx == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // lấy địa chỉ con trỏ của buffer ở kernle để tính shannon entropy
+
+    mappedBuf = FilterMapDataBuffer(Data, TRUE, &bufLen);
+
+    if (mappedBuf != NULL && bufLen > 0)
+    {
+        sampleLen = (bufLen < ENTROPY_SIZE) ? bufLen : ENTROPY_SIZE;
+        ctx->Record.ShannonEntropy = CalculateShannonEntropy(mappedBuf, sampleLen);
+    }
+
+    *CompletionContext = ctx;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+// Post Write Operation Callback
+
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostWrite(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PFILTER_IO_CONTEXT ctx = (PFILTER_IO_CONTEXT)CompletionContext;
+    UNREFERENCED_PARAMETER(FltObjects);
+
+    if (ctx == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) ||
+        !NT_SUCCESS(Data->IoStatus.Status) ||
+        Data->IoStatus.Information == 0)
+    {
+        FilterFreeContext(ctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    ctx->Record.DataLength.QuadPart = (LONGLONG)Data->IoStatus.Information;
+
+    // gửi irp lên user agent
+    (VOID) DriverComm_SendRecord(&ctx->Record);
+    FilterFreeContext(ctx);
+    return FLT_POSTOP_FINISHED_PROCESSING;
 }
