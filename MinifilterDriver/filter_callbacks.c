@@ -495,3 +495,130 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostWrite(
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
+
+// 2 hàm callback pre và post read operation
+// pre callback
+static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreRead(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Outptr_result_maybenull_ PVOID *CompletionContext)
+{
+    ULONG pid;
+    ULONG gid;
+    FLT_PREOP_CALLBACK_STATUS earlyStatus;
+    PFILTER_IO_CONTEXT ctx;
+    UNREFERENCED_PARAMETER(FltObjects);
+    *CompletionContext = NULL;
+
+    // Chặn chung
+    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
+    {
+        return earlyStatus;
+    }
+    if (Data->Iopb->Parameters.Read.Length == 0)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // tạo context
+    ctx = FilterCreateIoContext(Data, pid, gid, OP_READ, FALSE);
+
+    if (ctx == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    // khóa buffer khi đọc từ byteoffset = 0
+    if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart == 0 &&
+        !FlagOn(Data->Iopb->MinorFunction, IRP_MN_MDL) &&
+        !FLT_IS_SYSTEM_BUFFER(Data) &&
+        Data->Iopb->Parameters.Read.MdlAddress == NULL)
+    {
+        (VOID) FltLockUserBuffer(Data);
+    }
+
+    *CompletionContext = ctx;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+// post callback
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostRead(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PFILTER_IO_CONTEXT ctx = (PFILTER_IO_CONTEXT)CompletionContext;
+    PUCHAR mappedBuf;
+    ULONG bufLen = 0;
+    ULONG_PTR byteRead;
+    ULONG actualBytes;
+    ULONG sampleLen;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(Flags);
+
+    if (ctx == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    byteRead = Data->IoStatus.Information;
+
+    mappedBuf = FilterMapDataBuffer(Data, FALSE, &bufLen);
+    if (mappedBuf != NULL && bufLen > 0 && byteRead > 0)
+    {
+        actualBytes = (byteRead < (ULONG_PTR)bufLen) ? (ULONG)byteRead : bufLen;
+        sampleLen = (actualBytes < ENTROPY_SIZE) ? actualBytes : ENTROPY_SIZE;
+        ctx->Record.ShannonEntropy = CalculateShannonEntropy(mappedBuf, sampleLen);
+    }
+
+    ctx->Record.DataLength.QuadPart = (LONGLONG)byteRead;
+
+    (VOID) DriverComm_SendRecord(&ctx->Record);
+    FilterFreeContext(ctx);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostRead(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PFILTER_IO_CONTEXT ctx = (PFILTER_IO_CONTEXT)CompletionContext;
+    FLT_POSTOP_CALLBACK_STATUS retStatus = FLT_POSTOP_FINISHED_PROCESSING;
+
+    if (ctx == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) || !NT_SUCCESS(Data->IoStatus.Status) ||
+        Data->IoStatus.Information == 0)
+    {
+        FilterFreeContext(ctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // nếu đọc ngoài offset 0 -> ko cần tính entropy
+    if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart != 0)
+    {
+        ctx->Record.DataLength.QuadPart = (LONGLONG)Data->IoStatus.Information;
+        (VOID) DriverComm_SendRecord(&ctx->Record);
+        FilterFreeContext(ctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (!FltDoCompletionProcessingWhenSafe(
+            Data,
+            FltObjects,
+            CompletionContext,
+            Flags,
+            SafePostRead,
+            &retStatus))
+    {
+        FilterFreeContext(ctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    return retStatus;
+}
