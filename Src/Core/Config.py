@@ -58,7 +58,7 @@ class Config:
         "short_write_bytes_per_file",
         "short_read_to_write_ratio",
         "short_mean_entropy",
-        "short_max_entropy",
+        "short_max_entropy_diff",
         "short_entropy_diff",
         "short_high_entropy_ratio",
         "short_rename_count",

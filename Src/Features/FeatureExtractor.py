@@ -40,7 +40,7 @@ class FeatureExtractor:
         return round(min(read_ops / write_ops, self.max_read_to_write_ratio), 4)
 
     # Gom số liệu cơ bản dùng chung (hỗ trợ cả 'events' thô lẫn bộ đếm tích lũy của Long Window)
-    def _summarize_window(self, w: Dict[str, Any]) -> Dict[str, Any]:
+    def  _summarize_window(self, w: Dict[str, Any]) -> Dict[str, Any]:
         distinct_files: Set[str] = set(w.get("distinct_files", ()))
         entropy_pairs: Iterable[Tuple[float, float]] = w.get("entropy_pairs", ())
 
@@ -96,7 +96,7 @@ class FeatureExtractor:
         k = len(valid_pairs)
         if k > 0:
             mean_entropy = round(sum(h for h, _ in valid_pairs) / k, 4)
-            max_entropy = round(max(h for h, _ in valid_pairs), 4)
+            max_entropy_diff = round(max(d for _, d in valid_pairs), 4)
             entropy_diff = round(sum(d for _, d in valid_pairs) / k, 4)
             high_entropy_ratio = round(
                 sum(1 for h, _ in valid_pairs if h >= self.high_entropy_threshold) / k,
@@ -104,7 +104,7 @@ class FeatureExtractor:
             )
         else:
             mean_entropy = 0.0
-            max_entropy = 0.0
+            max_entropy_diff = 0.0
             entropy_diff = 0.0
             high_entropy_ratio = 0.0
 
@@ -136,7 +136,7 @@ class FeatureExtractor:
             "rename_count": rename_count,
             "delete_count": delete_count,
             "mean_entropy": mean_entropy,
-            "max_entropy": max_entropy,
+            "max_entropy_diff": max_entropy_diff,
             "entropy_diff": entropy_diff,
             "high_entropy_ratio": high_entropy_ratio,
             "ext_diversity": ext_diversity,
@@ -160,7 +160,7 @@ class FeatureExtractor:
             "short_write_bytes_per_file": round(s["write_bytes"] / eff_files, 4),
             "short_read_to_write_ratio": self._read_to_write_ratio(s["read_ops"], s["write_ops"]),
             "short_mean_entropy": s["mean_entropy"],
-            "short_max_entropy": s["max_entropy"],
+            "short_max_entropy_diff": s["max_entropy_diff"],
             "short_entropy_diff": s["entropy_diff"],
             "short_high_entropy_ratio": s["high_entropy_ratio"],
             "short_rename_count": s["rename_count"],
