@@ -622,3 +622,150 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostRead(
 
     return retStatus;
 }
+
+// pre set information call back
+
+static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreSetInformation(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Outptr_result_maybenull_ PVOID *CompletionContext)
+{
+    ULONG pid;
+    ULONG gid;
+    FLT_PREOP_CALLBACK_STATUS earlyStatus;
+    FILE_INFORMATION_CLASS infoClass;
+    ULONG bufLen;
+    PVOID infoBuf;
+    PFILTER_IO_CONTEXT ctx = NULL;
+
+    *CompletionContext = NULL;
+
+    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
+    {
+        return earlyStatus;
+    }
+
+    infoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    bufLen = Data->Iopb->Parameters.SetFileInformation.Length;
+    infoBuf = Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+
+    if (infoBuf == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    switch (infoClass)
+    {
+    case FileRenameInformation:
+    case FileRenameInformationEx:
+    {
+        PFILE_RENAME_INFORMATION renameInfo = (PFILE_RENAME_INFORMATION)infoBuf;
+        PFLT_FILE_NAME_INFORMATION destNameInfo = NULL;
+        NTSTATUS status;
+
+        const ULONG renameHeaderSize = (ULONG)FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+        if (bufLen < renameHeaderSize ||
+            renameInfo->FileNameLength == 0 ||
+            renameInfo->FileNameLength > bufLen - renameHeaderSize)
+        {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        status = FltGetDestinationFileNameInformation(
+            FltObjects->Instance,
+            FltObjects->FileObject,
+            renameInfo->RootDirectory,
+            renameInfo->FileName,
+            renameInfo->FileNameLength,
+            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+            &destNameInfo);
+        if (!NT_SUCCESS(status) || destNameInfo == NULL)
+        {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        ctx = FilterCreateIoContext(Data, pid, gid, OP_RENAME, FALSE);
+        if (ctx == NULL)
+        {
+            FltReleaseFileNameInformation(destNameInfo);
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        FilterCopyUnicodeString(&destNameInfo->Name, ctx->Record.NewFilePath, MAX_PATH_CHARS);
+        FltReleaseFileNameInformation(destNameInfo);
+        break;
+    }
+
+    case FileDispositionInformation:
+    {
+        PFILE_DISPOSITION_INFORMATION dispInfo = (PFILE_DISPOSITION_INFORMATION)infoBuf;
+        if (bufLen < sizeof(FILE_DISPOSITION_INFORMATION) || !dispInfo->DeleteFile)
+        {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        ctx = FilterCreateIoContext(Data, pid, gid, OP_DELETE, FALSE);
+        break;
+    }
+
+    case FileDispositionInformationEx:
+    {
+        PFILE_DISPOSITION_INFORMATION_EX dispExInfo = (PFILE_DISPOSITION_INFORMATION_EX)infoBuf;
+        if (bufLen < sizeof(FILE_DISPOSITION_INFORMATION_EX) ||
+            !FlagOn(dispExInfo->Flags, FILE_DISPOSITION_DELETE))
+        {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        ctx = FilterCreateIoContext(Data, pid, gid, OP_DELETE, FALSE);
+        break;
+    }
+
+    default:
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (ctx == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    *CompletionContext = ctx;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+// Post SetInformation Operation Callback (Xác nhận Rename / Delete thành công mới gửi)
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostSetInformation(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PFILTER_IO_CONTEXT ctx = (PFILTER_IO_CONTEXT)CompletionContext;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+
+    if (ctx == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) ||
+        !NT_SUCCESS(Data->IoStatus.Status))
+    {
+        FilterFreeContext(ctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    (VOID) DriverComm_SendRecord(&ctx->Record);
+    FilterFreeContext(ctx);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+// Bảng đăng ký 4 cặp Pre/Post Callback truyền cho FltRegisterFilter trong driver_entry.c
+CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
+    {IRP_MJ_CREATE, 0, MiniPreCreate, MiniPostCreate},
+    {IRP_MJ_READ, 0, MiniPreRead, MiniPostRead},
+    {IRP_MJ_WRITE, 0, MiniPreWrite, MiniPostWrite},
+    {IRP_MJ_SET_INFORMATION, 0, MiniPreSetInformation, MiniPostSetInformation},
+    {IRP_MJ_OPERATION_END}};
