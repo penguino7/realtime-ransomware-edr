@@ -9,9 +9,9 @@ from typing import List, Dict, Optional, Any
 from faker import Faker
 
 try:
-    from Src.Core.Config import Config
+    from Src.Core.Helpers import get_monitored_directories
 except (ImportError, ValueError):
-    from Core.Config import Config
+    from Core.Helpers import get_monitored_directories
 
 # Thiết lập encoding UTF-8 cho console Windows tránh UnicodeEncodeError
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -98,7 +98,7 @@ class FileEnvironmentManager:
         }
 
     def _default_directories(self) -> List[Path]:
-        return Config.get_monitored_directories()
+        return get_monitored_directories()
 
     def prepare_environment(self) -> None:
         """

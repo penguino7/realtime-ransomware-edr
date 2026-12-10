@@ -21,8 +21,10 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 try:
     from Src.Core.Config import Config
+    from Src.Core.Helpers import get_monitored_directories
 except (ImportError, ValueError):
     from Core.Config import Config
+    from Core.Helpers import get_monitored_directories
 
 
 # Lớp cơ sở trừu tượng định nghĩa khung chuẩn cho mọi kịch bản giả lập Workload
@@ -34,7 +36,7 @@ class BaseWorkload(ABC):
         self.target_dirs: List[Path] = target_dirs or self._default_directories()
 
     def _default_directories(self) -> List[Path]:
-        return Config.get_monitored_directories()
+        return get_monitored_directories()
 
     # Tìm đường dẫn tệp decoy_registry.json để tải nhanh danh sách file mồi
     def _find_registry_path(self) -> Optional[Path]:
