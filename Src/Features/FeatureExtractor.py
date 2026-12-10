@@ -173,11 +173,6 @@ class FeatureExtractor:
     # 2. Medium Window (9 đặc trưng)
     def extract_medium(self, med_w: Dict[str, Any]) -> Dict[str, Any]:
         s = self._summarize_window(med_w)
-        unique_dirs = {
-            os.path.dirname(f).lower()
-            for f in s["distinct_files"]
-            if f
-        }
 
         return {
             "med_duration_sec": s["duration"],
@@ -188,7 +183,7 @@ class FeatureExtractor:
             "med_rename_count": s["rename_count"],
             "med_delete_count": s["delete_count"],
             "med_ext_diversity": s["ext_diversity"],
-            "med_dir_traversal_count": len(unique_dirs),
+            "med_entropy_diff": s["entropy_diff"],
         }
 
     # 3. Long Window (1 metadata + 8 đặc trưng)

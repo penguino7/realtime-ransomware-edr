@@ -75,7 +75,7 @@ class Config:
         "med_rename_count",
         "med_delete_count",
         "med_ext_diversity",
-        "med_dir_traversal_count",
+        "med_entropy_diff",
         # Long Window (8)
         "long_duration_sec",
         "long_mean_entropy",
