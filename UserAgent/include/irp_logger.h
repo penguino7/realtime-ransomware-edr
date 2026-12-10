@@ -15,26 +15,17 @@ extern "C" {
 /* Dung lượng Ring Buffer trong User-Mode (~34 MB cho 32768 gói IRP_RECORD) */
 #define IRP_LOGGER_RING_CAPACITY 32768
 
-/* Bộ đếm thống kê để main.c đọc hiển thị realtime mỗi giây */
+/* Thống kê gọn cho tổng kết cuối phiên */
 typedef struct _IRP_LOGGER_STATS {
     LONG64 TotalPushed;
     LONG64 RowsWritten;
     LONG64 DroppedFull;
     LONG64 WriteErrors;
-    LONG64 CountCreate;
-    LONG64 CountWrite;
-    LONG64 CountRename;
-    LONG64 CountDelete;
-    LONG64 CountRead;
-    LONG64 CountOther;
     LONG CurrentQueued;
 } IRP_LOGGER_STATS, *PIRP_LOGGER_STATS;
 
-/*
- * Khởi tạo file CSV (UTF-8), cấp phát Ring Buffer và chạy Writer Thread nền.
- * Nếu Verbose == TRUE, Writer Thread sẽ in tóm tắt từng sự kiện ra Console.
- */
-HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath, _In_ BOOLEAN Verbose);
+/* Khởi tạo file CSV (UTF-8), cấp phát Ring Buffer và chạy Writer Thread nền. */
+HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath);
 
 /*
  * Đẩy 1 IRP_RECORD vào Ring Buffer (< 1 us, không chạm I/O đĩa).
@@ -43,7 +34,7 @@ HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath, _In_ BOOLEAN Verbose);
 void IrpLogger_Push(_In_ const IRP_RECORD *Record);
 
 /*
- * Dừng Writer Thread, xả (drain) sạch toàn bộ các gói còn trong Ring Buffer
+ * Dừng Writer Thread, xả sạch toàn bộ các gói còn trong Ring Buffer
  * xuống đĩa, fflush và đóng file CSV an toàn.
  */
 void IrpLogger_Shutdown(void);

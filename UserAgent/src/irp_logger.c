@@ -28,7 +28,6 @@ static FILE *g_csvFile = NULL;
 static HANDLE g_writerThread = NULL;
 static BOOLEAN g_initialized = FALSE;
 static BOOLEAN g_stopRequested = FALSE;
-static BOOLEAN g_verbose = FALSE;
 
 static BOOLEAN g_hasBaseTimestamp = FALSE;
 static LONGLONG g_baseTimestamp = 0;
@@ -40,12 +39,6 @@ static volatile LONG64 g_totalPushed = 0;
 static volatile LONG64 g_rowsWritten = 0;
 static volatile LONG64 g_droppedFull = 0;
 static volatile LONG64 g_writeErrors = 0;
-static volatile LONG64 g_countCreate = 0;
-static volatile LONG64 g_countWrite = 0;
-static volatile LONG64 g_countRename = 0;
-static volatile LONG64 g_countDelete = 0;
-static volatile LONG64 g_countRead = 0;
-static volatile LONG64 g_countOther = 0;
 
 static BOOL CALLBACK InitRingSyncOnce(
     _Inout_ PINIT_ONCE InitOnce,
@@ -236,19 +229,6 @@ static void WriteRecordRow(_In_ const IRP_RECORD *Rec)
     }
 
     InterlockedIncrement64(&g_rowsWritten);
-
-    if (g_verbose) {
-        printf("[IRP] %-6s pid=%-5lu gid=%-3lu (%s) H=%6.3f len=%lld path=%s%s%s\n",
-               opStr,
-               Rec->ProcessId,
-               Rec->GroupId,
-               procUtf8,
-               (double)Rec->ShannonEntropy,
-               Rec->DataLength.QuadPart,
-               pathUtf8,
-               (newPathUtf8[0] != '\0') ? " -> " : "",
-               newPathUtf8);
-    }
 }
 
 static DWORD WINAPI LoggerWriterThreadProc(_In_ LPVOID Param)
@@ -314,7 +294,7 @@ static DWORD WINAPI LoggerWriterThreadProc(_In_ LPVOID Param)
     return 0;
 }
 
-HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath, _In_ BOOLEAN Verbose)
+HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath)
 {
     if (CsvFilePath == NULL || CsvFilePath[0] == L'\0') {
         return E_INVALIDARG;
@@ -360,7 +340,6 @@ HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath, _In_ BOOLEAN Verbose)
     g_ringTail = 0;
     g_ringCount = 0;
     g_stopRequested = FALSE;
-    g_verbose = Verbose;
     g_hasBaseTimestamp = FALSE;
     g_baseTimestamp = 0;
 
@@ -368,12 +347,6 @@ HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath, _In_ BOOLEAN Verbose)
     InterlockedExchange64(&g_rowsWritten, 0);
     InterlockedExchange64(&g_droppedFull, 0);
     InterlockedExchange64(&g_writeErrors, 0);
-    InterlockedExchange64(&g_countCreate, 0);
-    InterlockedExchange64(&g_countWrite, 0);
-    InterlockedExchange64(&g_countRename, 0);
-    InterlockedExchange64(&g_countDelete, 0);
-    InterlockedExchange64(&g_countRead, 0);
-    InterlockedExchange64(&g_countOther, 0);
 
     g_initialized = TRUE;
 
@@ -411,15 +384,6 @@ void IrpLogger_Push(_In_ const IRP_RECORD *Record)
     }
 
     InterlockedIncrement64(&g_totalPushed);
-
-    switch (Record->OperationType) {
-        case OP_CREATE: InterlockedIncrement64(&g_countCreate); break;
-        case OP_WRITE:  InterlockedIncrement64(&g_countWrite);  break;
-        case OP_RENAME: InterlockedIncrement64(&g_countRename); break;
-        case OP_DELETE: InterlockedIncrement64(&g_countDelete); break;
-        case OP_READ:   InterlockedIncrement64(&g_countRead);   break;
-        default:        InterlockedIncrement64(&g_countOther);  break;
-    }
 
     if (g_ringCount >= IRP_LOGGER_RING_CAPACITY) {
         InterlockedIncrement64(&g_droppedFull);
@@ -491,12 +455,6 @@ void IrpLogger_GetStats(_Out_ PIRP_LOGGER_STATS OutStats)
     OutStats->RowsWritten = InterlockedCompareExchange64(&g_rowsWritten, 0, 0);
     OutStats->DroppedFull = InterlockedCompareExchange64(&g_droppedFull, 0, 0);
     OutStats->WriteErrors = InterlockedCompareExchange64(&g_writeErrors, 0, 0);
-    OutStats->CountCreate = InterlockedCompareExchange64(&g_countCreate, 0, 0);
-    OutStats->CountWrite = InterlockedCompareExchange64(&g_countWrite, 0, 0);
-    OutStats->CountRename = InterlockedCompareExchange64(&g_countRename, 0, 0);
-    OutStats->CountDelete = InterlockedCompareExchange64(&g_countDelete, 0, 0);
-    OutStats->CountRead = InterlockedCompareExchange64(&g_countRead, 0, 0);
-    OutStats->CountOther = InterlockedCompareExchange64(&g_countOther, 0, 0);
     OutStats->CurrentQueued = g_ringCount;
     LeaveCriticalSection(&g_ringLock);
 }
