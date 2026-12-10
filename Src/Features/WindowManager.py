@@ -1,194 +1,283 @@
-
-
-from dataclasses import dataclass, field
-from typing import Dict, List, Set, Optional, Tuple
+import os
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
     from ..Core.Config import Config
-    from ..Core.Schemas import IRPEvent, WindowSlice, IRPOperation
 except (ImportError, ValueError):
     from Src.Core.Config import Config
-    from Src.Core.Schemas import IRPEvent, WindowSlice, IRPOperation
+
+VALID_OPS: Set[str] = {"CREATE", "WRITE", "RENAME", "DELETE", "READ"}
+OS_READONLY_PREFIXES = ("windows\\", "program files\\", "program files (x86)\\")
 
 
-# Bộ đệm trạng thái nội bộ lưu trữ toàn bộ lịch sử thao tác của 1 tiến trình (PID).
-@dataclass
-class _ProcessBuffer:
-    pid: int
-    process_name: str
-    events: List[IRPEvent] = field(default_factory=list)
-    distinct_files_seen: Set[str] = field(default_factory=set)
-    distinct_files_order: List[str] = field(default_factory=list)
-    ticks_emitted: int = 0
+# Chuẩn hóa đường dẫn NT hoặc DOS về chữ thường dùng dấu '\'
+def _norm_path(path: Any) -> str:
+    if not path:
+        return ""
+    return str(path).strip().replace("/", "\\").lower()
 
-    # Thêm một sự kiện IRP vào bộ đệm và cập nhật tập hợp file riêng biệt.
-    def add_event(self, event: IRPEvent) -> None:
-        self.events.append(event)
-        if event.file_path:
-            norm_path = event.file_path.strip().lower()
-            if norm_path and norm_path not in self.distinct_files_seen:
-                self.distinct_files_seen.add(norm_path)
-                self.distinct_files_order.append(norm_path)
 
-    # Kiểm tra xem tiến trình đã tích lũy đủ file để kích hoạt Tick tiếp theo chưa.
-    def is_tick_ready(self, n_base: int) -> bool:
-        next_threshold = (self.ticks_emitted + 1) * n_base
-        return len(self.distinct_files_seen) >= next_threshold
+# Kiểm tra đường dẫn hệ điều hành chỉ-đọc sau tiền tố volume (\device\harddiskvolumeX\ hoặc C:\)
+def _is_readonly_os_path(norm_path: str) -> bool:
+    sub = norm_path
+    if sub.startswith("\\device\\harddiskvolume"):
+        idx = sub.find("\\", len("\\device\\harddiskvolume"))
+        sub = sub[idx + 1:] if idx != -1 else ""
+    elif len(sub) >= 3 and sub[1:3] == ":\\":
+        sub = sub[3:]
+    return sub.startswith(OS_READONLY_PREFIXES)
 
-    # Cắt 3 tầng cửa sổ (Short, Medium, Long) tại thời điểm kích hoạt Tick hiện tại.
-    def create_slices(
-        self,
-        short_size: int,
-        medium_size: int
-    ) -> Tuple[WindowSlice, WindowSlice, WindowSlice]:
-        # 1. Cửa sổ Dài (Long Window): Toàn bộ sự kiện từ đầu đến hiện tại
-        long_distinct_files = set(self.distinct_files_seen)
-        long_events = list(self.events)
-        long_start = long_events[0].timestamp if long_events else 0.0
-        long_end = long_events[-1].timestamp if long_events else 0.0
 
-        long_slice = WindowSlice(
-            window_type="LONG",
-            events=long_events,
-            distinct_files=long_distinct_files,
-            start_time=long_start,
-            end_time=long_end,
-        )
+# Lấy timestamp theo giây từ các cột thời gian chuẩn của Minifilter CSV
+def _parse_timestamp_sec(ev: Dict[str, Any]) -> float:
+    if "timestamp" in ev and ev["timestamp"] not in (None, ""):
+        return float(ev["timestamp"])
+    if "timestamp_sec" in ev and ev["timestamp_sec"] not in (None, ""):
+        return float(ev["timestamp_sec"])
+    if "timestamp_raw" in ev and ev["timestamp_raw"] not in (None, ""):
+        return float(ev["timestamp_raw"]) / 1e7
+    return 0.0
 
-        # 2. Cửa sổ Vừa (Medium Window): Tối đa 50 file riêng biệt gần nhất
-        med_files_list = self.distinct_files_order[-medium_size:]
-        med_distinct_files = set(med_files_list)
-        med_events = self._filter_events_by_files(self.events, med_distinct_files)
-        med_start = med_events[0].timestamp if med_events else long_start
-        med_end = med_events[-1].timestamp if med_events else long_end
 
-        med_slice = WindowSlice(
-            window_type="MEDIUM",
-            events=med_events,
-            distinct_files=med_distinct_files,
-            start_time=med_start,
-            end_time=med_end,
-        )
+# Bộ đệm trạng thái riêng cho mỗi GroupId (GID)
+class _GroupBuffer:
+    def __init__(self, gid: int, process_name: str) -> None:
+        self.gid: int = gid
+        self.process_name: str = process_name
 
-        # 3. Cửa sổ Ngắn (Short Window): Đúng 10 file riêng biệt gần nhất
-        short_files_list = self.distinct_files_order[-short_size:]
-        short_distinct_files = set(short_files_list)
-        short_events = self._filter_events_by_files(self.events, short_distinct_files)
-        short_start = short_events[0].timestamp if short_events else long_start
-        short_end = short_events[-1].timestamp if short_events else long_end
+        self.recent_events: List[Dict[str, Any]] = []
+        self.distinct_files_seen: Set[str] = set()
+        self.distinct_files_order: List[str] = []
+        self.ticks_emitted: int = 0
 
-        short_slice = WindowSlice(
-            window_type="SHORT",
-            events=short_events,
-            distinct_files=short_distinct_files,
-            start_time=short_start,
-            end_time=short_end,
-        )
+        # Trạng thái Entropy gốc & lúc ghi (cộng dồn toàn vòng đời GID)
+        self.baseline_map: Dict[str, float] = {}
+        self.baseline_by_dir_stem: Dict[Tuple[str, str], float] = {}
+        self.file_write_entropy: Dict[str, Tuple[float, float]] = {}
+        self.large_write_seen: Set[str] = set()
 
-        return short_slice, med_slice, long_slice
+        # Bộ đếm cộng dồn cho Long Window (không cần giữ toàn bộ events từ đầu)
+        self.long_start_time: Optional[float] = None
+        self.long_end_time: float = 0.0
+        self.long_write_ops: int = 0
+        self.long_read_ops: int = 0
+        self.long_write_bytes: int = 0
+        self.long_rename_count: int = 0
+        self.long_delete_count: int = 0
+        self.long_written_files: Set[str] = set()
 
-    # Lọc danh sách các sự kiện thuộc về tập hợp các file mục tiêu,
-    # bắt đầu từ thời điểm file mục tiêu đầu tiên được truy cập đến sự kiện cuối cùng.
-    @staticmethod
-    def _filter_events_by_files(
-        all_events: List[IRPEvent],
-        target_files: Set[str]
-    ) -> List[IRPEvent]:
-        if not target_files or not all_events:
-            return []
+    def record_baseline(self, path: str, entropy: float) -> None:
+        if path in self.baseline_map:
+            return
+        self.baseline_map[path] = entropy
+        parent = os.path.dirname(path)
+        stem, _ = os.path.splitext(os.path.basename(path))
+        if stem:
+            key = (parent, stem)
+            if key not in self.baseline_by_dir_stem:
+                self.baseline_by_dir_stem[key] = entropy
 
-        # Tìm vị trí sự kiện đầu tiên chạm vào một trong các target_files
+    def lookup_baseline(self, path: str) -> Optional[float]:
+        if path in self.baseline_map:
+            return self.baseline_map[path]
+
+        # Thử cắt phần đuôi mở rộng nối thêm (a.docx.locked -> a.docx)
+        fname = os.path.basename(path)
+        if "." in fname:
+            stripped = path.rsplit(".", 1)[0]
+            if stripped in self.baseline_map:
+                return self.baseline_map[stripped]
+
+        # Thử tra cùng thư mục + cùng stem gốc (a.docx -> a.locked)
+        parent = os.path.dirname(path)
+        stem, _ = os.path.splitext(fname)
+        if stem:
+            return self.baseline_by_dir_stem.get((parent, stem))
+        return None
+
+    def _slice_recent_window(self, file_limit: int) -> Dict[str, Any]:
+        target_list = self.distinct_files_order[-file_limit:]
+        target_set = set(target_list)
+
         first_idx = None
-        for i, ev in enumerate(all_events):
-            norm_path = ev.file_path.strip().lower() if ev.file_path else ""
-            if norm_path in target_files:
+        for i, ev in enumerate(self.recent_events):
+            if ev["target_path"] in target_set:
                 first_idx = i
                 break
 
         if first_idx is None:
-            return []
+            events: List[Dict[str, Any]] = []
+        else:
+            events = [
+                ev for ev in self.recent_events[first_idx:]
+                if ev["target_path"] in target_set
+            ]
 
-        # Lấy toàn bộ sự kiện từ mốc bắt đầu đó trở đi mà thuộc target_files
-        return [
-            ev for ev in all_events[first_idx:]
-            if ev.file_path and ev.file_path.strip().lower() in target_files
+        entropy_pairs = [
+            self.file_write_entropy[p]
+            for p in target_set
+            if p in self.file_write_entropy
         ]
+        return {
+            "events": events,
+            "distinct_files": target_set,
+            "entropy_pairs": entropy_pairs,
+        }
+
+    def trim_recent_events(self, medium_size: int) -> None:
+        if len(self.distinct_files_order) <= medium_size:
+            return
+        active_med = set(self.distinct_files_order[-medium_size:])
+        first_idx = None
+        for i, ev in enumerate(self.recent_events):
+            if ev["target_path"] in active_med:
+                first_idx = i
+                break
+        if first_idx is None:
+            self.recent_events.clear()
+        elif first_idx > 0:
+            self.recent_events = self.recent_events[first_idx:]
+
+    def build_long_window(self) -> Dict[str, Any]:
+        return {
+            "start_time": self.long_start_time if self.long_start_time is not None else 0.0,
+            "end_time": self.long_end_time,
+            "distinct_files": self.distinct_files_seen,
+            "write_ops": self.long_write_ops,
+            "read_ops": self.long_read_ops,
+            "write_bytes": self.long_write_bytes,
+            "rename_count": self.long_rename_count,
+            "delete_count": self.long_delete_count,
+            "written_files_count": len(self.long_written_files),
+            "entropy_pairs": list(self.file_write_entropy.values()),
+        }
 
 
-# Lớp điều phối quản lý cửa sổ trượt đa tầng và kích hoạt sự kiện Tick theo PID.
-# Được dùng chung cho cả DatasetBuilder (offline) và Detector (online).
+# Quản lý cửa sổ trượt đa tầng theo GroupId và phát Tick mỗi N_BASE file riêng biệt.
 class WindowManager:
-    # Khởi tạo WindowManager với các tham số cấu hình lấy từ Config.
     def __init__(
         self,
         n_base: Optional[int] = None,
         short_window_size: Optional[int] = None,
         medium_window_size: Optional[int] = None,
+        excluded_processes: Optional[Set[str]] = None,
     ) -> None:
-        self.n_base: int = n_base or Config.N_BASE
-        self.short_window_size: int = short_window_size or Config.SHORT_WINDOW_SIZE
-        self.medium_window_size: int = medium_window_size or Config.MEDIUM_WINDOW_SIZE
-
-        # Bảng băm lưu trữ bộ đệm tiến trình: Dict[PID, _ProcessBuffer]
-        self._buffers: Dict[int, _ProcessBuffer] = {}
-
-    # Tiếp nhận một sự kiện IRP, nạp vào bộ đệm của PID tương ứng và kiểm tra điều kiện Tick.
-    # Returns:
-    # Tuple[WindowSlice, WindowSlice, WindowSlice, int]: (short, med, long, tick_index)
-    # nếu sự kiện này kích hoạt Tick mới.
-    # None: nếu tiến trình chưa tích lũy đủ số file riêng biệt để đạt mốc Tick mới.
-    def add_event(
-        self,
-        event: IRPEvent
-    ) -> Optional[Tuple[WindowSlice, WindowSlice, WindowSlice, int]]:
-        pid = event.pid
-        if pid not in self._buffers:
-            self._buffers[pid] = _ProcessBuffer(
-                pid=pid,
-                process_name=event.process_name
-            )
-
-        buf = self._buffers[pid]
-        buf.add_event(event)
-
-        # Kiểm tra điều kiện kích hoạt Tick (chạm mốc N_base * k files)
-        if buf.is_tick_ready(self.n_base):
-            buf.ticks_emitted += 1
-            tick_index = buf.ticks_emitted
-            short_s, med_s, long_s = buf.create_slices(
-                short_size=self.short_window_size,
-                medium_size=self.medium_window_size
-            )
-            return short_s, med_s, long_s, tick_index
-
-        return None
-
-    # Truy vấn nhanh bộ 3 lát cắt cửa sổ hiện tại của một tiến trình mà không làm tăng Tick.
-    def get_process_windows(
-        self,
-        pid: int
-    ) -> Optional[Tuple[WindowSlice, WindowSlice, WindowSlice, int]]:
-        buf = self._buffers.get(pid)
-        if not buf or not buf.events:
-            return None
-
-        short_s, med_s, long_s = buf.create_slices(
-            short_size=self.short_window_size,
-            medium_size=self.medium_window_size
+        self.n_base: int = n_base if n_base is not None else Config.N_BASE
+        self.short_window_size: int = (
+            short_window_size if short_window_size is not None else Config.SHORT_WINDOW_SIZE
         )
-        return short_s, med_s, long_s, buf.ticks_emitted
+        self.medium_window_size: int = (
+            medium_window_size if medium_window_size is not None else Config.MEDIUM_WINDOW_SIZE
+        )
+        self.excluded_processes: Set[str] = (
+            excluded_processes if excluded_processes is not None else Config.EXCLUDED_PROCESSES
+        )
+        self._buffers: Dict[int, _GroupBuffer] = {}
 
-    # Trả về số lượng file riêng biệt mà tiến trình PID đã tác động đến thời điểm hiện tại.
-    def get_distinct_files_count(self, pid: int) -> int:
-        buf = self._buffers.get(pid)
-        return len(buf.distinct_files_seen) if buf else 0
-
-    # Giải phóng bộ đệm của một tiến trình khi tiến trình đó kết thúc hoặc bị tiêu diệt.
-    def cleanup_process(self, pid: int) -> None:
-        if pid in self._buffers:
-            del self._buffers[pid]
-
-    # Xóa sạch bộ đệm của toàn bộ tiến trình (dùng khi bắt đầu phiên mới).
     def reset(self) -> None:
         self._buffers.clear()
 
+    # Nạp 1 dòng IRP (dict từ CSV hoặc listener) và trả về (short_w, med_w, long_w, tick_idx, proc_name) khi chạm Tick
+    def add_event(
+        self, event: Dict[str, Any]
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], int, str]]:
+        try:
+            gid = int(event.get("gid", 0))
+        except (TypeError, ValueError):
+            return None
+        if gid <= 0:
+            return None
+
+        proc_raw = str(event.get("process_name", "")).strip()
+        proc_lower = proc_raw.lower()
+        if proc_lower in self.excluded_processes:
+            return None
+
+        op = str(event.get("operation", "")).strip().upper()
+        if op not in VALID_OPS:
+            return None
+
+        old_path = _norm_path(event.get("file_path", ""))
+        if op == "RENAME":
+            new_path = _norm_path(event.get("new_path") or event.get("new_file_path") or "")
+            target_path = new_path or old_path
+        else:
+            target_path = old_path
+
+        if not target_path:
+            return None
+
+        # Bước 1: Bỏ qua CREATE/READ vào thư mục hệ điều hành chỉ-đọc (không tính vào thời gian/Tick)
+        if op in ("CREATE", "READ") and _is_readonly_os_path(target_path):
+            return None
+
+        buf = self._buffers.get(gid)
+        if buf is None:
+            buf = _GroupBuffer(gid=gid, process_name=proc_raw or "unknown")
+            self._buffers[gid] = buf
+        elif proc_raw and buf.process_name == "unknown":
+            buf.process_name = proc_raw
+
+        ts = _parse_timestamp_sec(event)
+        size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
+        entropy = float(event.get("entropy") if event.get("entropy") not in (None, "") else -1.0)
+
+        # Bước 2: Kế thừa baseline & Write-Entropy khi đổi tên file
+        if op == "RENAME" and old_path and old_path != target_path:
+            if old_path in buf.baseline_map and target_path not in buf.baseline_map:
+                buf.record_baseline(target_path, buf.baseline_map[old_path])
+            if old_path in buf.file_write_entropy:
+                buf.file_write_entropy[target_path] = buf.file_write_entropy[old_path]
+            if old_path in buf.large_write_seen:
+                buf.large_write_seen.add(target_path)
+
+        # Bước 3: First-Read-Wins cập nhật baseline từ OP_READ (ByteOffset == 0 -> entropy >= 0)
+        if op == "READ" and entropy >= 0.0:
+            buf.record_baseline(target_path, entropy)
+
+        # Bước 4: Cập nhật Write-Entropy & Delta H từ OP_WRITE (chặn footer < 256B ghi đè chunk lớn)
+        if op == "WRITE" and entropy >= 0.0:
+            is_large = size_bytes >= 256
+            if is_large or target_path not in buf.large_write_seen:
+                base_h = buf.lookup_baseline(target_path)
+                diff = round(entropy - base_h, 6) if base_h is not None else 0.0
+                buf.file_write_entropy[target_path] = (entropy, diff)
+                if is_large:
+                    buf.large_write_seen.add(target_path)
+
+        # Bước 5: Cập nhật bộ đếm cộng dồn Long Window & bộ đệm sự kiện gần đây
+        if buf.long_start_time is None:
+            buf.long_start_time = ts
+        buf.long_end_time = ts
+
+        if op == "WRITE":
+            buf.long_write_ops += 1
+            buf.long_write_bytes += size_bytes
+            buf.long_written_files.add(target_path)
+        elif op == "READ":
+            buf.long_read_ops += 1
+        elif op == "RENAME":
+            buf.long_rename_count += 1
+        elif op == "DELETE":
+            buf.long_delete_count += 1
+
+        if target_path not in buf.distinct_files_seen:
+            buf.distinct_files_seen.add(target_path)
+            buf.distinct_files_order.append(target_path)
+
+        buf.recent_events.append({
+            "timestamp": ts,
+            "operation": op,
+            "target_path": target_path,
+            "size_bytes": size_bytes,
+        })
+        buf.trim_recent_events(self.medium_window_size)
+
+        if len(buf.distinct_files_seen) >= (buf.ticks_emitted + 1) * self.n_base:
+            buf.ticks_emitted += 1
+            short_w = buf._slice_recent_window(self.short_window_size)
+            med_w = buf._slice_recent_window(self.medium_window_size)
+            long_w = buf.build_long_window()
+            return short_w, med_w, long_w, buf.ticks_emitted, buf.process_name
+
+        return None

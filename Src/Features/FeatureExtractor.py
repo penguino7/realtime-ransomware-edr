@@ -1,20 +1,16 @@
-
-from pathlib import Path
-from typing import Dict, Any, List, Set, Optional
+import os
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
     from ..Core.Config import Config
-    from ..Core.Schemas import WindowSlice, FeatureVector, IRPOperation, IRPEvent
 except (ImportError, ValueError):
     from Src.Core.Config import Config
-    from Src.Core.Schemas import WindowSlice, FeatureVector, IRPOperation, IRPEvent
 
 
-# Bộ trích xuất đặc trưng toán học của hệ thống Realtime Ransomware EDR.
+# Trích xuất 33 đặc trưng hành vi từ 3 lát cắt cửa sổ (Short / Medium / Long).
 class FeatureExtractor:
     MAX_READ_TO_WRITE_RATIO: float = 100.0
 
-    # Khởi tạo FeatureExtractor với các tham số cấu hình lấy từ Config.
     def __init__(
         self,
         epsilon: Optional[float] = None,
@@ -23,279 +19,227 @@ class FeatureExtractor:
         monitored_extensions: Optional[Set[str]] = None,
         max_read_to_write_ratio: Optional[float] = None,
     ) -> None:
-        self.epsilon: float = epsilon or Config.EPSILON
-        self.min_duration_floor: float = min_duration_floor or Config.MIN_DURATION_FLOOR_SEC
-        self.high_entropy_threshold: float = high_entropy_threshold or Config.HIGH_ENTROPY_THRESHOLD
-        self.monitored_extensions: Set[str] = monitored_extensions or Config.MONITORED_EXTENSIONS
+        self.epsilon: float = epsilon if epsilon is not None else Config.EPSILON
+        self.min_duration_floor: float = (
+            min_duration_floor if min_duration_floor is not None else Config.MIN_DURATION_FLOOR_SEC
+        )
+        self.high_entropy_threshold: float = (
+            high_entropy_threshold if high_entropy_threshold is not None else Config.HIGH_ENTROPY_THRESHOLD
+        )
+        self.monitored_extensions: Set[str] = (
+            monitored_extensions if monitored_extensions is not None else Config.MONITORED_EXTENSIONS
+        )
         self.max_read_to_write_ratio: float = (
-            max_read_to_write_ratio
-            if max_read_to_write_ratio is not None
-            else getattr(Config, "MAX_READ_TO_WRITE_RATIO", self.MAX_READ_TO_WRITE_RATIO)
+            max_read_to_write_ratio if max_read_to_write_ratio is not None else self.MAX_READ_TO_WRITE_RATIO
         )
 
-    # Phương thức điều phối chính: Tính toán toàn bộ 33 đặc trưng và đóng gói vào FeatureVector.
-    def extract_features(
-        self,
-        short_slice: WindowSlice,
-        med_slice: WindowSlice,
-        long_slice: WindowSlice,
-        sample_id: str,
-        pid: int,
-        process_name: str,
-        tick_index: int,
-        label: int = 0
-    ) -> FeatureVector:
-        short_feats = self._compute_short_features(short_slice)
-        med_feats = self._compute_medium_features(med_slice)
-        long_feats = self._compute_long_features(long_slice)
-
-        return FeatureVector(
-            # 1. Metadata định danh (4 cột)
-            sample_id=sample_id,
-            pid=pid,
-            process_name=process_name,
-            tick_index=tick_index,
-            # 2. Short Window Features (16 đặc trưng)
-            short_duration_sec=short_feats["short_duration_sec"],
-            short_write_ops_per_sec=short_feats["short_write_ops_per_sec"],
-            short_read_ops_per_sec=short_feats["short_read_ops_per_sec"],
-            short_write_bytes_per_sec=short_feats["short_write_bytes_per_sec"],
-            short_write_ops_per_file=short_feats["short_write_ops_per_file"],
-            short_write_bytes_per_file=short_feats["short_write_bytes_per_file"],
-            short_read_to_write_ratio=short_feats["short_read_to_write_ratio"],
-            short_mean_entropy=short_feats["short_mean_entropy"],
-            short_max_entropy=short_feats["short_max_entropy"],
-            short_entropy_diff=short_feats["short_entropy_diff"],
-            short_high_entropy_ratio=short_feats["short_high_entropy_ratio"],
-            short_rename_count=short_feats["short_rename_count"],
-            short_delete_count=short_feats["short_delete_count"],
-            short_ext_diversity=short_feats["short_ext_diversity"],
-            short_new_ext_files_ratio=short_feats["short_new_ext_files_ratio"],
-            short_inplace_rewrite_ratio=short_feats["short_inplace_rewrite_ratio"],
-            # 3. Medium Window Features (9 đặc trưng)
-            med_duration_sec=med_feats["med_duration_sec"],
-            med_write_ops_per_sec=med_feats["med_write_ops_per_sec"],
-            med_read_to_write_ratio=med_feats["med_read_to_write_ratio"],
-            med_mean_entropy=med_feats["med_mean_entropy"],
-            med_high_entropy_ratio=med_feats["med_high_entropy_ratio"],
-            med_rename_count=med_feats["med_rename_count"],
-            med_delete_count=med_feats["med_delete_count"],
-            med_ext_diversity=med_feats["med_ext_diversity"],
-            med_dir_traversal_count=med_feats["med_dir_traversal_count"],
-            # 4. Long Window Features (1 metadata + 8 đặc trưng)
-            long_total_files=long_feats["long_total_files"],
-            long_duration_sec=long_feats["long_duration_sec"],
-            long_mean_entropy=long_feats["long_mean_entropy"],
-            long_entropy_diff=long_feats["long_entropy_diff"],
-            long_high_entropy_ratio=long_feats["long_high_entropy_ratio"],
-            long_rename_ratio=long_feats["long_rename_ratio"],
-            long_delete_ratio=long_feats["long_delete_ratio"],
-            long_new_ext_files_ratio=long_feats["long_new_ext_files_ratio"],
-            long_inplace_rewrite_ratio=long_feats["long_inplace_rewrite_ratio"],
-            # 5. Target Label (1 cột)
-            label=label,
-        )
-
-    # Tính tỷ lệ Đọc/Ghi có chặn trần max_read_to_write_ratio chống bùng nổ khi write_ops = 0.
-    def _compute_read_to_write_ratio(self, read_ops: int, write_ops: int) -> float:
+    # Tỷ lệ Đọc/Ghi có chặn trần khi write_ops == 0
+    def _read_to_write_ratio(self, read_ops: int, write_ops: int) -> float:
         if write_ops == 0:
             return self.max_read_to_write_ratio if read_ops > 0 else 0.0
         return round(min(read_ops / write_ops, self.max_read_to_write_ratio), 4)
 
-    # Tính các chỉ số Write-Entropy dùng chung cho cả 3 tầng cửa sổ.
-    def _compute_write_entropy_metrics(
-        self, window_slice: WindowSlice
-    ) -> tuple[float, float, float, float]:
-        file_entropies, file_diffs = self._get_per_file_entropy_stats(window_slice)
-        total_written_files = len(file_entropies)
-        if total_written_files == 0:
-            return 0.0, 0.0, 0.0, 0.0
-        mean_entropy = round(sum(file_entropies) / total_written_files, 4)
-        max_entropy = round(max(file_entropies), 4)
-        entropy_diff = round(sum(file_diffs) / len(file_diffs), 4) if file_diffs else 0.0
-        high_entropy_count = sum(1 for h in file_entropies if h >= self.high_entropy_threshold)
-        high_entropy_ratio = round(high_entropy_count / total_written_files, 4)
-        return mean_entropy, max_entropy, entropy_diff, high_entropy_ratio
+    # Gom số liệu cơ bản dùng chung (hỗ trợ cả 'events' thô lẫn bộ đếm tích lũy của Long Window)
+    def _summarize_window(self, w: Dict[str, Any]) -> Dict[str, Any]:
+        distinct_files: Set[str] = set(w.get("distinct_files", ()))
+        entropy_pairs: Iterable[Tuple[float, float]] = w.get("entropy_pairs", ())
 
-    # Tính tỷ lệ file mang đuôi lạ và tỷ lệ ghi đè in-place trên tổng số file của lát cắt.
-    def _compute_new_ext_and_inplace_ratios(
-        self, window_slice: WindowSlice, total_files: int
-    ) -> tuple[float, float]:
-        if total_files <= 0:
-            return 0.0, 0.0
-        new_ext_files = sum(
-            1 for f in window_slice.distinct_files
-            if Path(f).suffix and Path(f).suffix.lower() not in self.monitored_extensions
-        )
-        new_ext_files_ratio = round(new_ext_files / (total_files + self.epsilon), 4)
-        written_files = {
-            ev.file_path.strip().lower() for ev in window_slice.events
-            if ev.operation == IRPOperation.WRITE and ev.file_path
-        }
-        inplace_rewrite_ratio = round(len(written_files) / (total_files + self.epsilon), 4)
-        return new_ext_files_ratio, inplace_rewrite_ratio
+        if "events" in w:
+            events: List[Dict[str, Any]] = w["events"]
+            start_time = float(w["start_time"]) if "start_time" in w else (
+                float(events[0]["timestamp"]) if events else 0.0
+            )
+            end_time = float(w["end_time"]) if "end_time" in w else (
+                float(events[-1]["timestamp"]) if events else 0.0
+            )
 
-    # Tính toán 16 đặc trưng của Cửa Sổ Ngắn (10 file riêng biệt gần nhất).
-    def _compute_short_features(self, short_slice: WindowSlice) -> Dict[str, Any]:
-        duration = short_slice.duration_sec
-        write_ops = short_slice.write_ops_count
-        read_ops = short_slice.read_ops_count
-        write_bytes = short_slice.total_write_bytes
-        total_files = len(short_slice.distinct_files)
+            write_ops = 0
+            read_ops = 0
+            write_bytes = 0
+            rename_count = 0
+            delete_count = 0
+            written_files: Set[str] = set()
 
-        # Tốc độ I/O theo thời gian (áp dụng ngưỡng sàn thời gian tối thiểu chống bùng nổ số học ảo)
+            for ev in events:
+                op = ev.get("operation", "")
+                if op == "WRITE":
+                    write_ops += 1
+                    write_bytes += int(ev.get("size_bytes", 0) or 0)
+                    tpath = ev.get("target_path") or ev.get("file_path") or ""
+                    if tpath:
+                        written_files.add(tpath.strip().lower())
+                elif op == "READ":
+                    read_ops += 1
+                elif op == "RENAME":
+                    rename_count += 1
+                elif op == "DELETE":
+                    delete_count += 1
+
+            written_count = len(written_files)
+        else:
+            start_time = float(w.get("start_time", 0.0))
+            end_time = float(w.get("end_time", 0.0))
+            write_ops = int(w.get("write_ops", 0))
+            read_ops = int(w.get("read_ops", 0))
+            write_bytes = int(w.get("write_bytes", 0))
+            rename_count = int(w.get("rename_count", 0))
+            delete_count = int(w.get("delete_count", 0))
+            written_count = int(w.get("written_files_count", 0))
+
+        duration = max(0.0, round(end_time - start_time, 6))
         eff_duration = max(duration, self.min_duration_floor)
-        write_ops_per_sec = round(write_ops / eff_duration, 4)
-        read_ops_per_sec = round(read_ops / eff_duration, 4)
-        write_bytes_per_sec = round(write_bytes / eff_duration, 4)
-
-        # Đặc trưng tần suất, dung lượng theo file và tỷ lệ hành vi đọc/ghi
+        total_files = len(distinct_files)
         eff_files = max(total_files, 1)
-        short_write_ops_per_file = round(write_ops / eff_files, 4)
-        short_write_bytes_per_file = round(write_bytes / eff_files, 4)
-        short_read_to_write_ratio = self._compute_read_to_write_ratio(read_ops, write_ops)
 
-        mean_entropy, max_entropy, entropy_diff, high_entropy_ratio = (
-            self._compute_write_entropy_metrics(short_slice)
-        )
-        new_ext_files_ratio, inplace_rewrite_ratio = (
-            self._compute_new_ext_and_inplace_ratios(short_slice, total_files)
-        )
+        # Thống kê Write-Entropy hợp lệ (>= 0.0, bỏ qua -1.0 và các thao tác không ghi)
+        valid_pairs = [(float(h), float(d)) for (h, d) in entropy_pairs if float(h) >= 0.0]
+        k = len(valid_pairs)
+        if k > 0:
+            mean_entropy = round(sum(h for h, _ in valid_pairs) / k, 4)
+            max_entropy = round(max(h for h, _ in valid_pairs), 4)
+            entropy_diff = round(sum(d for _, d in valid_pairs) / k, 4)
+            high_entropy_ratio = round(
+                sum(1 for h, _ in valid_pairs if h >= self.high_entropy_threshold) / k,
+                4,
+            )
+        else:
+            mean_entropy = 0.0
+            max_entropy = 0.0
+            entropy_diff = 0.0
+            high_entropy_ratio = 0.0
 
-        # Thao tác cấu trúc
-        rename_count = short_slice.rename_count
-        delete_count = short_slice.delete_count
+        # Thống kê đuôi mở rộng trên distinct_files
+        unique_exts: Set[str] = set()
+        new_ext_count = 0
+        for fpath in distinct_files:
+            _, ext = os.path.splitext(fpath)
+            ext = ext.lower()
+            if ext:
+                unique_exts.add(ext)
+                if ext not in self.monitored_extensions:
+                    new_ext_count += 1
 
-        # Độ đa dạng định dạng file (unique extensions / total files)
-        unique_exts = {
-            Path(f).suffix.lower() for f in short_slice.distinct_files
-            if Path(f).suffix
-        }
-        ext_diversity = round(len(unique_exts) / (total_files + self.epsilon), 4) if total_files else 0.0
+        denom_f = total_files + self.epsilon
+        ext_diversity = round(len(unique_exts) / denom_f, 4) if total_files > 0 else 0.0
+        new_ext_ratio = round(new_ext_count / denom_f, 4) if total_files > 0 else 0.0
+        inplace_ratio = round(written_count / denom_f, 4) if total_files > 0 else 0.0
 
         return {
-            "short_duration_sec": duration,
-            "short_write_ops_per_sec": write_ops_per_sec,
-            "short_read_ops_per_sec": read_ops_per_sec,
-            "short_write_bytes_per_sec": write_bytes_per_sec,
-            "short_write_ops_per_file": short_write_ops_per_file,
-            "short_write_bytes_per_file": short_write_bytes_per_file,
-            "short_read_to_write_ratio": short_read_to_write_ratio,
-            "short_mean_entropy": mean_entropy,
-            "short_max_entropy": max_entropy,
-            "short_entropy_diff": entropy_diff,
-            "short_high_entropy_ratio": high_entropy_ratio,
-            "short_rename_count": rename_count,
-            "short_delete_count": delete_count,
-            "short_ext_diversity": ext_diversity,
-            "short_new_ext_files_ratio": new_ext_files_ratio,
-            "short_inplace_rewrite_ratio": inplace_rewrite_ratio,
+            "total_files": total_files,
+            "eff_files": eff_files,
+            "denom_f": denom_f,
+            "duration": duration,
+            "eff_duration": eff_duration,
+            "write_ops": write_ops,
+            "read_ops": read_ops,
+            "write_bytes": write_bytes,
+            "rename_count": rename_count,
+            "delete_count": delete_count,
+            "mean_entropy": mean_entropy,
+            "max_entropy": max_entropy,
+            "entropy_diff": entropy_diff,
+            "high_entropy_ratio": high_entropy_ratio,
+            "ext_diversity": ext_diversity,
+            "new_ext_ratio": new_ext_ratio,
+            "inplace_ratio": inplace_ratio,
+            "distinct_files": distinct_files,
         }
 
-    # Tính toán 9 đặc trưng của Cửa Sổ Vừa (tối đa 50 file riêng biệt gần nhất).
-    def _compute_medium_features(self, med_slice: WindowSlice) -> Dict[str, Any]:
-        duration = med_slice.duration_sec
-        write_ops = med_slice.write_ops_count
-        read_ops = med_slice.read_ops_count
+    # 1. Short Window (16 đặc trưng)
+    def extract_short(self, short_w: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._summarize_window(short_w)
+        eff_dur = s["eff_duration"]
+        eff_files = s["eff_files"]
 
-        # Tốc độ ghi và tỷ lệ Đọc/Ghi
-        eff_duration = max(duration, self.min_duration_floor)
-        write_ops_per_sec = round(write_ops / eff_duration, 4)
-        read_to_write_ratio = self._compute_read_to_write_ratio(read_ops, write_ops)
-
-        # Trích xuất thống kê Write-Entropy (ShieldFS: chỉ tính trên các file có thao tác ghi/sửa đổi)
-        mean_entropy, _, _, high_entropy_ratio = self._compute_write_entropy_metrics(med_slice)
-
-        # Thao tác cấu trúc
-        total_files = len(med_slice.distinct_files)
-        rename_count = med_slice.rename_count
-        delete_count = med_slice.delete_count
-
-        # Độ đa dạng định dạng file
-        unique_exts = {
-            Path(f).suffix.lower() for f in med_slice.distinct_files
-            if Path(f).suffix
+        return {
+            "short_duration_sec": s["duration"],
+            "short_write_ops_per_sec": round(s["write_ops"] / eff_dur, 4),
+            "short_read_ops_per_sec": round(s["read_ops"] / eff_dur, 4),
+            "short_write_bytes_per_sec": round(s["write_bytes"] / eff_dur, 4),
+            "short_write_ops_per_file": round(s["write_ops"] / eff_files, 4),
+            "short_write_bytes_per_file": round(s["write_bytes"] / eff_files, 4),
+            "short_read_to_write_ratio": self._read_to_write_ratio(s["read_ops"], s["write_ops"]),
+            "short_mean_entropy": s["mean_entropy"],
+            "short_max_entropy": s["max_entropy"],
+            "short_entropy_diff": s["entropy_diff"],
+            "short_high_entropy_ratio": s["high_entropy_ratio"],
+            "short_rename_count": s["rename_count"],
+            "short_delete_count": s["delete_count"],
+            "short_ext_diversity": s["ext_diversity"],
+            "short_new_ext_files_ratio": s["new_ext_ratio"],
+            "short_inplace_rewrite_ratio": s["inplace_ratio"],
         }
-        ext_diversity = round(len(unique_exts) / (total_files + self.epsilon), 4) if total_files else 0.0
 
-        # Số lượng thư mục cha khác nhau bị duyệt qua
+    # 2. Medium Window (9 đặc trưng)
+    def extract_medium(self, med_w: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._summarize_window(med_w)
         unique_dirs = {
-            str(Path(f).parent).lower() for f in med_slice.distinct_files
+            os.path.dirname(f).lower()
+            for f in s["distinct_files"]
             if f
         }
-        dir_traversal_count = len(unique_dirs)
 
         return {
-            "med_duration_sec": duration,
-            "med_write_ops_per_sec": write_ops_per_sec,
-            "med_read_to_write_ratio": read_to_write_ratio,
-            "med_mean_entropy": mean_entropy,
-            "med_high_entropy_ratio": high_entropy_ratio,
-            "med_rename_count": rename_count,
-            "med_delete_count": delete_count,
-            "med_ext_diversity": ext_diversity,
-            "med_dir_traversal_count": dir_traversal_count,
+            "med_duration_sec": s["duration"],
+            "med_write_ops_per_sec": round(s["write_ops"] / s["eff_duration"], 4),
+            "med_read_to_write_ratio": self._read_to_write_ratio(s["read_ops"], s["write_ops"]),
+            "med_mean_entropy": s["mean_entropy"],
+            "med_high_entropy_ratio": s["high_entropy_ratio"],
+            "med_rename_count": s["rename_count"],
+            "med_delete_count": s["delete_count"],
+            "med_ext_diversity": s["ext_diversity"],
+            "med_dir_traversal_count": len(unique_dirs),
         }
 
-    # Tính toán đặc trưng của Cửa Sổ Dài (Tích lũy toàn bộ vòng đời tiến trình).
-    # Lưu ý: long_total_files chỉ lưu làm metadata CSV (không đưa vào train);
-    # các đặc trưng hành vi được chuẩn hóa sang tỷ lệ để bất biến theo độ dài phiên.
-    def _compute_long_features(self, long_slice: WindowSlice) -> Dict[str, Any]:
-        total_files = len(long_slice.distinct_files)
-        duration = long_slice.duration_sec
-
-        # Thống kê Write-Entropy tích lũy toàn bộ vòng đời
-        mean_entropy, _, entropy_diff, high_entropy_ratio = (
-            self._compute_write_entropy_metrics(long_slice)
-        )
-
-        # Tỷ lệ đổi tên và xóa tích lũy trên tổng số file đã chạm
-        rename_ratio = round(long_slice.rename_count / (total_files + self.epsilon), 4) if total_files > 0 else 0.0
-        delete_ratio = round(long_slice.delete_count / (total_files + self.epsilon), 4) if total_files > 0 else 0.0
-
-        # Tỷ lệ file mang đuôi lạ và tỷ lệ ghi đè trực tiếp lên file cũ
-        new_ext_files_ratio, inplace_rewrite_ratio = (
-            self._compute_new_ext_and_inplace_ratios(long_slice, total_files)
-        )
+    # 3. Long Window (1 metadata + 8 đặc trưng)
+    def extract_long(self, long_w: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._summarize_window(long_w)
+        total_files = s["total_files"]
+        denom_f = s["denom_f"]
 
         return {
             "long_total_files": total_files,
-            "long_duration_sec": duration,
-            "long_mean_entropy": mean_entropy,
-            "long_entropy_diff": entropy_diff,
-            "long_high_entropy_ratio": high_entropy_ratio,
-            "long_rename_ratio": rename_ratio,
-            "long_delete_ratio": delete_ratio,
-            "long_new_ext_files_ratio": new_ext_files_ratio,
-            "long_inplace_rewrite_ratio": inplace_rewrite_ratio,
+            "long_duration_sec": s["duration"],
+            "long_mean_entropy": s["mean_entropy"],
+            "long_entropy_diff": s["entropy_diff"],
+            "long_high_entropy_ratio": s["high_entropy_ratio"],
+            "long_rename_ratio": round(s["rename_count"] / denom_f, 4) if total_files > 0 else 0.0,
+            "long_delete_ratio": round(s["delete_count"] / denom_f, 4) if total_files > 0 else 0.0,
+            "long_new_ext_files_ratio": s["new_ext_ratio"],
+            "long_inplace_rewrite_ratio": s["inplace_ratio"],
         }
 
-    # Trích xuất giá trị Entropy mới nhất và Delta H của từng file riêng biệt trong lát cắt.
-    # Áp dụng nguyên lý Write-Entropy (ShieldFS):
-    # - Chỉ xét các sự kiện thay đổi nội dung dữ liệu (WRITE, RENAME mang dữ liệu mới).
-    # - Tuyệt đối loại trừ các sự kiện DELETE (H=0.0) và READ để không làm méo mó và pha loãng phân phối entropy.
-    # - Đảm bảo mỗi file chỉ đóng góp đúng 1 giá trị mới nhất vào thống kê trung bình.
-    @classmethod
-    def _get_per_file_entropy_stats(cls, window_slice: WindowSlice) -> tuple[List[float], List[float]]:
-        latest_entropy_map: Dict[str, float] = {}
-        latest_diff_map: Dict[str, float] = {}
+    # Tổng hợp đầy đủ metadata (nếu truyền) + 33 đặc trưng + label (nếu truyền) thành 1 dict
+    def extract_features(
+        self,
+        short_w: Dict[str, Any],
+        med_w: Dict[str, Any],
+        long_w: Dict[str, Any],
+        sample_id: Optional[str] = None,
+        gid: Optional[int] = None,
+        process_name: Optional[str] = None,
+        tick_index: Optional[int] = None,
+        label: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        row: Dict[str, Any] = {}
+        if sample_id is not None:
+            row["sample_id"] = sample_id
+        if gid is not None:
+            row["gid"] = int(gid)
+        if process_name is not None:
+            row["process_name"] = process_name
+        if tick_index is not None:
+            row["tick_index"] = int(tick_index)
 
-        # Các thao tác ghi nhận sự thay đổi nội dung file thực tế
-        CONTENT_MODIFYING_OPS = {IRPOperation.WRITE, IRPOperation.RENAME}
+        row.update(self.extract_short(short_w))
+        row.update(self.extract_medium(med_w))
+        row.update(self.extract_long(long_w))
 
-        for ev in window_slice.events:
-            if not ev.file_path:
-                continue
-            # Chỉ ghi nhận các sự kiện ghi/đổi tên nội dung
-            if ev.operation not in CONTENT_MODIFYING_OPS:
-                continue
+        if label is not None:
+            row["label"] = int(label)
+        return row
 
-            norm_path = ev.file_path.strip().lower()
-            if norm_path in window_slice.distinct_files:
-                # Cập nhật trạng thái entropy mới nhất của file tại thời điểm này
-                latest_entropy_map[norm_path] = ev.entropy
-                latest_diff_map[norm_path] = ev.entropy_diff
-
-        entropies = list(latest_entropy_map.values())
-        diffs = list(latest_diff_map.values())
-        return entropies, diffs
+    # Trả về list đúng 33 giá trị float theo thứ tự Config.FEATURE_NAMES để đưa vào model
+    @staticmethod
+    def to_feature_list(features_dict: Dict[str, Any]) -> List[float]:
+        return [float(features_dict[name]) for name in Config.FEATURE_NAMES]
