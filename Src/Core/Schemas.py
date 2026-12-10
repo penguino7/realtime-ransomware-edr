@@ -1,154 +1,98 @@
-
 from enum import Enum
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Set, Optional, Dict, Any
 
-try:
-    from .Config import Config
-except (ImportError, ValueError):
-    from Src.Core.Config import Config
 
-
-# Phân loại các thao tác I/O hệ thống tệp chuẩn hóa từ Procmon hoặc Kernel IRP.
+# 5 thao tác I/O chuẩn xuất ra từ Minifilter Driver (RansomShared.h -> irp_logger.c)
 class IRPOperation(str, Enum):
     CREATE = "CREATE"
     WRITE = "WRITE"
-    READ = "READ"
     RENAME = "RENAME"
     DELETE = "DELETE"
-    CLOSE = "CLOSE"
-    OTHER = "OTHER"
+    READ = "READ"
 
-    # Chuẩn hóa tên thao tác từ chuỗi Procmon hoặc Minifilter Driver.
     @classmethod
-    def from_str(cls, op_name: str) -> "IRPOperation":
+    def from_str(cls, op_name: str) -> Optional["IRPOperation"]:
         op_upper = op_name.strip().upper()
-        if "CREATE" in op_upper:
-            return cls.CREATE
-        elif "WRITE" in op_upper:
-            return cls.WRITE
-        elif "READ" in op_upper:
-            return cls.READ
-        elif "RENAME" in op_upper or "SETRENAME" in op_upper:
-            return cls.RENAME
-        elif "DELETE" in op_upper or "SETDISPOSITION" in op_upper:
-            return cls.DELETE
-        elif "CLOSE" in op_upper or "CLEANUP" in op_upper:
-            return cls.CLOSE
-        return cls.OTHER
+        try:
+            return cls(op_upper)
+        except ValueError:
+            return None
 
 
-# Đại diện cho 1 sự kiện I/O hoàn chỉnh sau khi ghép cặp
-# thao tác hệ thống tệp và độ hỗn loạn Shannon Entropy.
+# Đại diện cho 1 dòng log IRP chuẩn hóa từ RansomAgent.exe (10 cột CSV).
+# Quy ước từ Kernel: entropy == -1.0 nghĩa là thao tác không đo entropy
+# (CREATE, RENAME, DELETE, READ với ByteOffset > 0, hoặc WRITE không map được buffer).
 @dataclass(slots=True)
 class IRPEvent:
-    timestamp: float                    # Dấu thời gian micro-giây 
-    pid: int                            # Process ID thực thi thao tác
-    process_name: str                   # Tên file thực thi 
-    operation: IRPOperation             # Loại thao tác chuẩn hóa
-    file_path: str                      # Đường dẫn tệp mục tiêu 
-    old_path: Optional[str] = None      # Đường dẫn cũ nếu là thao tác đổi tên 
-    size_bytes: int = 0                 # Số lượng byte được đọc hoặc ghi
-    entropy: float = 0.0                # Shannon Entropy tức thời của file (0.0 - 8.0)
-    baseline_entropy: float = 0.0       # Shannon Entropy gốc ban đầu từ Baseline Snapshot
-    entropy_matched: bool = False       # True nếu ghép cặp thành công với watchdog realtime
-    match_delta_sec: Optional[float] = None # Sai lệch thời gian giữa IRP và Watchdog (giây)
-    entropy_source: str = "baseline_fallback" # Nguồn entropy: "realtime", "baseline_fallback", "deletion"
+    timestamp: float                  # Thời gian tương đối (giây) từ timestamp_sec hoặc timestamp_raw / 1e7
+    pid: int                          # Process ID thực thi thao tác
+    gid: int                          # Group ID cây tiến trình do Minifilter cấp phát
+    process_name: str                 # Tên tiến trình thực thi
+    operation: IRPOperation           # CREATE, WRITE, RENAME, DELETE, READ
+    file_path: str                    # Đường dẫn NT gốc của tệp bị tác động
+    new_path: Optional[str] = None    # Đường dẫn đích mới (chỉ có ở OP_RENAME)
+    size_bytes: int = 0               # Số byte thực tế đọc/ghi (data_length)
+    entropy: float = -1.0             # Shannon Entropy đo trên RAM (-1.0 nếu không đo)
 
-    # Độ biến thiên Entropy so với Baseline (Delta H = H_current - H_baseline).
-    @property
-    def entropy_diff(self) -> float:
-        return round(self.entropy - self.baseline_entropy, 4)
-
-    # Phần mở rộng định dạng file (ví dụ: .docx, .txt).
     @property
     def extension(self) -> str:
-        return Path(self.file_path).suffix.lower()
-
-    # Kiểm tra tệp tin có đạt ngưỡng Entropy mã hóa theo Config hay không.
-    @property
-    def is_high_entropy(self) -> bool:
-        return self.entropy >= Config.HIGH_ENTROPY_THRESHOLD
-
-    # Chuyển đổi thành từ điển phục vụ lưu trữ trung gian (Interim CSV).
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "timestamp": self.timestamp,
-            "pid": self.pid,
-            "process_name": self.process_name,
-            "operation": self.operation.value,
-            "file_path": self.file_path,
-            "old_path": self.old_path or "",
-            "size_bytes": self.size_bytes,
-            "entropy": self.entropy,
-            "baseline_entropy": self.baseline_entropy,
-            "entropy_diff": self.entropy_diff,
-            "entropy_matched": self.entropy_matched,
-            "match_delta_sec": self.match_delta_sec if self.match_delta_sec is not None else "",
-            "entropy_source": self.entropy_source,
-        }
+        target = self.new_path if (self.operation == IRPOperation.RENAME and self.new_path) else self.file_path
+        return Path(target).suffix.lower() if target else ""
 
 
-# Đại diện cho một lát cắt dữ liệu trong cửa sổ trượt (Short, Medium hoặc Long)
-# tại thời điểm tính toán đặc trưng của tiến trình.
+# Lát cắt dữ liệu trong cửa sổ trượt (Short, Medium hoặc Long) tại một Tick.
 @dataclass(slots=True)
 class WindowSlice:
-    window_type: str                            # Loại cửa sổ ("SHORT", "MEDIUM", "LONG")
+    window_type: str                  # "SHORT", "MEDIUM" hoặc "LONG"
     events: List[IRPEvent] = field(default_factory=list)
     distinct_files: Set[str] = field(default_factory=set)
-    start_time: float = 0.0                     # Thời điểm bắt đầu sự kiện đầu tiên trong cửa sổ
-    end_time: float = 0.0                       # Thời điểm kết thúc sự kiện cuối cùng trong cửa sổ
+    start_time: float = 0.0
+    end_time: float = 0.0
 
-    # Khoảng thời gian tồn tại của cửa sổ tính bằng giây (Delta t).
     @property
     def duration_sec(self) -> float:
-        duration = self.end_time - self.start_time
-        return max(0.0, round(duration, 6))
+        return max(0.0, round(self.end_time - self.start_time, 6))
 
-    # Tổng dung lượng byte đã ghi trong cửa sổ.
     @property
     def total_write_bytes(self) -> int:
         return sum(ev.size_bytes for ev in self.events if ev.operation == IRPOperation.WRITE)
 
-    # Tổng số lần thực hiện thao tác WRITE trong cửa sổ.
     @property
     def write_ops_count(self) -> int:
         return sum(1 for ev in self.events if ev.operation == IRPOperation.WRITE)
 
-    # Tổng số lần thực hiện thao tác READ trong cửa sổ.
     @property
     def read_ops_count(self) -> int:
         return sum(1 for ev in self.events if ev.operation == IRPOperation.READ)
 
-    # Tổng số lần thực hiện thao tác RENAME trong cửa sổ.
     @property
     def rename_count(self) -> int:
         return sum(1 for ev in self.events if ev.operation == IRPOperation.RENAME)
 
-    # Tổng số lần thực hiện thao tác DELETE trong cửa sổ.
     @property
     def delete_count(self) -> int:
         return sum(1 for ev in self.events if ev.operation == IRPOperation.DELETE)
 
 
-# Vector đặc trưng hoàn chỉnh của một Tick
+# Vector đặc trưng hoàn chỉnh của một Tick (Metadata + 33 đặc trưng + Label)
 @dataclass(slots=True)
 class FeatureVector:
     # 1. Metadata định danh (4 cột)
-    sample_id: str                      # Mã định danh phiên chạy (ví dụ: session_benign_01)
-    pid: int                            # Định danh duy nhất của tiến trình (Process ID)
-    process_name: str                   # Tên tiến trình thực thi
-    tick_index: int                     # Chỉ số Tick (1, 2, 3...)
+    sample_id: str
+    gid: int
+    process_name: str
+    tick_index: int
 
     # 2. Short Window Features (16 đặc trưng)
     short_duration_sec: float
     short_write_ops_per_sec: float
     short_read_ops_per_sec: float
     short_write_bytes_per_sec: float
-    short_write_ops_per_file: float     # Tần suất ghi trên mỗi file trong cửa sổ ngắn
-    short_write_bytes_per_file: float   # Dung lượng byte ghi trên mỗi file trong cửa sổ ngắn
-    short_read_to_write_ratio: float    # Tỷ lệ Đọc/Ghi trong cửa sổ ngắn
+    short_write_ops_per_file: float
+    short_write_bytes_per_file: float
+    short_read_to_write_ratio: float
     short_mean_entropy: float
     short_max_entropy: float
     short_entropy_diff: float
@@ -171,7 +115,7 @@ class FeatureVector:
     med_dir_traversal_count: int
 
     # 4. Long Window Features (1 metadata quy mô + 8 đặc trưng)
-    long_total_files: int               # Metadata lưu CSV, loại khỏi tập train để tránh bias độ dài phiên
+    long_total_files: int
     long_duration_sec: float
     long_mean_entropy: float
     long_entropy_diff: float
@@ -182,18 +126,14 @@ class FeatureVector:
     long_inplace_rewrite_ratio: float
 
     # 5. Target Label (1 cột)
-    label: int                          # 0 = Benign, 1 = Ransomware
+    label: int = 0
 
-    # Xuất toàn bộ 39 trường dữ liệu thành Dictionary chuẩn
-    # khớp chính xác 100% với header của dataset.csv.
     def to_dict(self) -> Dict[str, Any]:
         return {
-            # Metadata
             "sample_id": self.sample_id,
-            "pid": self.pid,
+            "gid": self.gid,
             "process_name": self.process_name,
             "tick_index": self.tick_index,
-            # Short Window (16)
             "short_duration_sec": self.short_duration_sec,
             "short_write_ops_per_sec": self.short_write_ops_per_sec,
             "short_read_ops_per_sec": self.short_read_ops_per_sec,
@@ -210,7 +150,6 @@ class FeatureVector:
             "short_ext_diversity": self.short_ext_diversity,
             "short_new_ext_files_ratio": self.short_new_ext_files_ratio,
             "short_inplace_rewrite_ratio": self.short_inplace_rewrite_ratio,
-            # Medium Window (9)
             "med_duration_sec": self.med_duration_sec,
             "med_write_ops_per_sec": self.med_write_ops_per_sec,
             "med_read_to_write_ratio": self.med_read_to_write_ratio,
@@ -220,7 +159,6 @@ class FeatureVector:
             "med_delete_count": self.med_delete_count,
             "med_ext_diversity": self.med_ext_diversity,
             "med_dir_traversal_count": self.med_dir_traversal_count,
-            # Long Window (1 metadata + 8 đặc trưng)
             "long_total_files": self.long_total_files,
             "long_duration_sec": self.long_duration_sec,
             "long_mean_entropy": self.long_mean_entropy,
@@ -230,14 +168,11 @@ class FeatureVector:
             "long_delete_ratio": self.long_delete_ratio,
             "long_new_ext_files_ratio": self.long_new_ext_files_ratio,
             "long_inplace_rewrite_ratio": self.long_inplace_rewrite_ratio,
-            # Label
             "label": self.label,
         }
 
-    # Trích xuất danh sách đúng 33 giá trị đặc trưng số học theo thứ tự chuẩn để phục vụ suy luận mô hình AI
     def to_feature_list(self) -> List[float]:
         return [
-            # Short Window (16)
             self.short_duration_sec,
             self.short_write_ops_per_sec,
             self.short_read_ops_per_sec,
@@ -254,7 +189,6 @@ class FeatureVector:
             self.short_ext_diversity,
             self.short_new_ext_files_ratio,
             self.short_inplace_rewrite_ratio,
-            # Medium Window (9)
             self.med_duration_sec,
             self.med_write_ops_per_sec,
             self.med_read_to_write_ratio,
@@ -264,7 +198,6 @@ class FeatureVector:
             float(self.med_delete_count),
             self.med_ext_diversity,
             float(self.med_dir_traversal_count),
-            # Long Window (8 features - không gồm long_total_files)
             self.long_duration_sec,
             self.long_mean_entropy,
             self.long_entropy_diff,
@@ -274,16 +207,3 @@ class FeatureVector:
             self.long_new_ext_files_ratio,
             self.long_inplace_rewrite_ratio,
         ]
-
-
-# Cảnh báo phát hiện hành vi Ransomware thời gian thực do Detector sinh ra
-# để chuyển sang Responder kích hoạt phản ứng tiêu diệt tiến trình.
-@dataclass(slots=True)
-class DetectionAlert:
-    pid: int                            # PID của tiến trình độc hại
-    process_name: str                   # Tên file thực thi độc hại
-    confidence: float                   # Điểm xác suất dự đoán của mô hình AI
-    tick_index: int                     # Chỉ số Tick phát hiện
-    blast_radius: int                   # Số lượng file riêng biệt đã bị tác động
-    timestamp: float                    # Thời điểm đưa ra quyết định cảnh báo
-    features: Optional[FeatureVector] = None  # Vector đặc trưng làm bằng chứng số (evidence)
