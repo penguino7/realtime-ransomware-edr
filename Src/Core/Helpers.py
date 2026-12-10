@@ -45,6 +45,7 @@ def get_monitored_directories() -> List[Path]:
 def ensure_directories() -> None:
     for directory in (
         Config.RAW_DATA_DIR,
+        Config.INTERIM_DATA_DIR,
         Config.PROCESSED_DATA_DIR,
         Config.MODELS_DIR,
         Config.REPORTS_DIR,

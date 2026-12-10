@@ -8,6 +8,7 @@ class Config:
     PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
     DATA_DIR: Path = PROJECT_ROOT / "Data"
     RAW_DATA_DIR: Path = DATA_DIR / "Raw"              # Log CSV xuất thẳng từ RansomAgent.exe
+    INTERIM_DATA_DIR: Path = DATA_DIR / "Interim"      # Log CSV đã lọc sạch từ CleanRawData.ipynb
     PROCESSED_DATA_DIR: Path = DATA_DIR / "Processed"  # Tập đặc trưng đã trích xuất (dataset.csv)
     MODELS_DIR: Path = PROJECT_ROOT / "Models"
     REPORTS_DIR: Path = PROJECT_ROOT / "Reports"
