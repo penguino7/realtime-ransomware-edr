@@ -30,13 +30,8 @@ scratch/
 ProcessProject.md
 MinifilterPlan.md
 
-# Dữ liệu huấn luyện (Giữ cấu trúc bằng .gitkeep)
-
-!Data/Raw/.gitkeep
-
-!Data/Interim/.gitkeep
-
-!Data/Processed/.gitkeep
+# Dữ liệu huấn luyện & log thu thập
+Data/
 *.pml
 *.evtx
 

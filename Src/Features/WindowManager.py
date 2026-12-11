@@ -25,7 +25,15 @@ def _is_readonly_os_path(norm_path: str) -> bool:
         sub = sub[idx + 1:] if idx != -1 else ""
     elif len(sub) >= 3 and sub[1:3] == ":\\":
         sub = sub[3:]
-    return sub.startswith(OS_READONLY_PREFIXES)
+    if sub.startswith(OS_READONLY_PREFIXES):
+        return True
+    # Bỏ qua thư mục cài phần mềm theo user (users\<user>\appdata\local\programs\...)
+    if sub.startswith("users\\"):
+        user_sub = sub[len("users\\"):]
+        slash = user_sub.find("\\")
+        if slash != -1 and user_sub[slash:].startswith("\\appdata\\local\\programs\\"):
+            return True
+    return False
 
 
 # Lấy timestamp theo giây từ các cột thời gian chuẩn của Minifilter CSV
