@@ -1,32 +1,77 @@
 from pathlib import Path
-from typing import Set, List
+from typing import List, NamedTuple, Set
 
 
-# Hằng số cấu hình và đường dẫn dùng chung cho toàn bộ pipeline Python.
+class DataPaths(NamedTuple):
+    raw_dir: Path
+    interim_dir: Path
+    dataset_path: Path
+
+
+# Cấu hình dùng chung
 class Config:
     # 1. Đường dẫn dự án
     PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
     DATA_DIR: Path = PROJECT_ROOT / "Data"
-    RAW_DATA_DIR: Path = DATA_DIR / "Raw"              # Log CSV xuất thẳng từ RansomAgent.exe
-    INTERIM_DATA_DIR: Path = DATA_DIR / "Interim"      # Log CSV đã lọc sạch từ CleanRawData.ipynb
-    PROCESSED_DATA_DIR: Path = DATA_DIR / "Processed"  # Tập đặc trưng đã trích xuất (dataset.csv)
+    RAW_DATA_DIR: Path = DATA_DIR / "Raw"
+    RAW_TEST_DIR: Path = DATA_DIR / "RawTest"
+    INTERIM_DATA_DIR: Path = DATA_DIR / "Interim"
+    INTERIM_TEST_DIR: Path = DATA_DIR / "InterimTest"
+    PROCESSED_DATA_DIR: Path = DATA_DIR / "Processed"
     MODELS_DIR: Path = PROJECT_ROOT / "Models"
     REPORTS_DIR: Path = PROJECT_ROOT / "Reports"
     FIGURES_DIR: Path = REPORTS_DIR / "Figures"
     DATASET_FILENAME: str = "dataset.csv"
+    TEST_DATASET_FILENAME: str = "test_dataset.csv"
 
-    # 2. Tham số cửa sổ trượt & Tick
+    @classmethod
+    def data_paths(cls, split: str = "train") -> DataPaths:
+        if split == "train":
+            return DataPaths(cls.RAW_DATA_DIR, cls.INTERIM_DATA_DIR,
+                             cls.PROCESSED_DATA_DIR / cls.DATASET_FILENAME)
+        if split == "test":
+            return DataPaths(cls.RAW_TEST_DIR, cls.INTERIM_TEST_DIR,
+                             cls.PROCESSED_DATA_DIR / cls.TEST_DATASET_FILENAME)
+        raise ValueError("split phải là 'train' hoặc 'test'")
+
+    # GID mặc định theo phiên
+    SESSION_TARGET_GIDS = {
+        "train": {
+            "benign_office_media_01": [7],
+            "ransom_akira_01": [9],
+            "ransom_blackbasta_01": [8],
+            "ransom_cerber_01": [13],
+            "ransom_conti_01": [12],
+            "ransom_jigsaw_01": [48],
+            "ransom_lockbit_01": [36],
+            "ransom_locky_01": [17],
+            "ransom_ryuk_01": [12],
+        },
+        "test": {
+            "benign_browser_test": [14, 34, 38],
+            "benign_dev_test": [8],
+            "benign_installer_other_test": [15],
+            "ransom_babuk_test": [3],
+            "ransom_maze_test": [16],
+            "ransom_phobos_test": [49],
+            "ransom_thanos_test": [18],
+            "ransom_wannacry_test": [18],
+        },
+    }
+
+    # 2. Cửa sổ và tick
     N_BASE: int = 10
+    MAX_TICKS_PER_GID: int = 250
     SHORT_WINDOW_SIZE: int = 10
     MEDIUM_WINDOW_SIZE: int = 50
     EPSILON: float = 1e-6
     MIN_DURATION_FLOOR_SEC: float = 0.005
 
-    # 3. Ngưỡng Shannon Entropy (khớp MinifilterDriver/entropy.h)
+    # 3. Entropy theo entropy.h
     ENTROPY_SAMPLE_SIZE: int = 65536
     HIGH_ENTROPY_THRESHOLD: float = 7.0
 
-    # 4. Đuôi file giám sát & tiến trình loại trừ
+    # 4. Bộ lọc file và tiến trình
     MONITORED_EXTENSIONS: Set[str] = {
         ".docx", ".xlsx", ".pdf", ".txt", ".csv", ".json",
         ".py", ".sql", ".html", ".xml", ".cpp",
@@ -42,12 +87,12 @@ class Config:
         "msmpeng.exe",
     }
 
-    # 5. Siêu tham số huấn luyện ML
+    # 5. Huấn luyện
     RANDOM_STATE: int = 42
     TEST_SIZE: float = 0.20
     VAL_SIZE: float = 0.20
 
-    # 6. Danh sách đúng 33 đặc trưng (16 Short + 9 Medium + 8 Long)
+    # 6. Đặc trưng ML (33)
     FEATURE_NAMES: List[str] = [
         # Short Window (16)
         "short_duration_sec",

@@ -33,7 +33,7 @@ MinifilterPlan.md
 /ThresoldPlan.md
 
 # Dữ liệu huấn luyện & log thu thập
-Data/
+/Data/
 *.pml
 *.evtx
 

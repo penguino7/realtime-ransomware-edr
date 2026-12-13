@@ -4,7 +4,7 @@ from typing import List
 from .Config import Config
 
 
-# Trả về danh sách thư mục mồi DecoyDocs dùng chung cho FileGenerator & WorkloadSimulator
+# Thư mục file mồi
 def get_monitored_directories() -> List[Path]:
     home = Path.home()
     standard_user_folders = (
@@ -41,11 +41,13 @@ def get_monitored_directories() -> List[Path]:
     return directories
 
 
-# Tạo sẵn các thư mục dữ liệu, mô hình và báo cáo nếu chưa tồn tại
+# Tạo thư mục dự án
 def ensure_directories() -> None:
     for directory in (
         Config.RAW_DATA_DIR,
+        Config.RAW_TEST_DIR,
         Config.INTERIM_DATA_DIR,
+        Config.INTERIM_TEST_DIR,
         Config.PROCESSED_DATA_DIR,
         Config.MODELS_DIR,
         Config.REPORTS_DIR,
