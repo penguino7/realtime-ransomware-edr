@@ -235,10 +235,23 @@ class WindowManager:
 
         buf = self._buffers.get(gid)
         if buf is None:
+            if op == "DELETE" and "\\$recycle.bin\\" in target_path:
+                return None
             buf = _GroupBuffer(gid=gid, process_name=proc_raw or "unknown")
             self._buffers[gid] = buf
         elif proc_raw and buf.process_name == "unknown":
             buf.process_name = proc_raw
+
+        # File bị ghi toàn byte 0 (wipe 0x00) rồi DELETE:
+        # gỡ giá trị 0.0 khỏi file_write_entropy để không kéo tụt mean_entropy/entropy_diff,
+        # và làm bước này trước khi lọc DELETE ở $Recycle.Bin (tránh rác từ SHEmptyRecycleBin)
+        if op == "DELETE":
+            prev_we = buf.file_write_entropy.get(target_path)
+            if prev_we is not None and prev_we[0] == 0.0:
+                buf.file_write_entropy.pop(target_path, None)
+                buf.large_write_seen.discard(target_path)
+            if "\\$recycle.bin\\" in target_path:
+                return None
 
         ts = _parse_timestamp_sec(event)
         size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
@@ -257,10 +270,13 @@ class WindowManager:
         if op == "READ" and entropy >= 0.0:
             buf.record_baseline(target_path, entropy)
 
-        # Bước 4: Cập nhật Write-Entropy & Delta H từ OP_WRITE (chặn footer < 256B ghi đè chunk lớn)
+        # Bước 4: Cập nhật Write-Entropy & Delta H từ OP_WRITE (chặn footer < 256B và khối 0x00 ghi đè chunk đã có dữ liệu > 0)
         if op == "WRITE" and entropy >= 0.0:
             is_large = size_bytes >= 256
-            if is_large or target_path not in buf.large_write_seen:
+            prev_we = buf.file_write_entropy.get(target_path)
+            if entropy == 0.0 and prev_we is not None and prev_we[0] > 0.0:
+                pass
+            elif is_large or target_path not in buf.large_write_seen:
                 base_h = buf.lookup_baseline(target_path)
                 diff = round(entropy - base_h, 6) if base_h is not None else 0.0
                 buf.file_write_entropy[target_path] = (entropy, diff)
