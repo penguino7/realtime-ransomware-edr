@@ -90,6 +90,10 @@ class Config:
     # 5. Huấn luyện
     RANDOM_STATE: int = 42
     N_SPLITS: int = 5
+    N_ITER: int = 20
+    THRESHOLD_MIN: float = 0.10
+    THRESHOLD_MAX: float = 0.90
+    THRESHOLD_STEP: float = 0.01
 
     # 6. Xác nhận và đánh giá
     CONFIRM_WINDOW: int = 3

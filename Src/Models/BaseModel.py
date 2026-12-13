@@ -5,8 +5,6 @@ from typing import Any, Self
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.metrics import confusion_matrix, f1_score, recall_score
-from sklearn.model_selection import RandomizedSearchCV, cross_val_predict
 
 from ..Core.Config import Config
 
@@ -70,71 +68,3 @@ class BaseRansomwareModel(ABC):
             feature_names=payload.get("feature_names"),
         )
         return instance
-
-    # Baseline hiện tại của TrainModels.ipynb
-    # Chọn tham số theo ROC-AUC
-    def tune(
-        self,
-        X: Features,
-        y: Labels,
-        groups: Labels,
-        cv: Any,
-        n_iter: int = 20,
-        param_distributions: dict[str, list[Any]] | None = None,
-    ) -> tuple[dict[str, Any], float, pd.DataFrame]:
-        params = param_distributions or self.default_param_grid()
-        search = RandomizedSearchCV(
-            estimator=self.estimator,
-            param_distributions=params,
-            n_iter=n_iter,
-            scoring="roc_auc",
-            cv=cv,
-            random_state=Config.RANDOM_STATE,
-            n_jobs=1,
-            verbose=1,
-        )
-        search.fit(X, y, groups=groups)
-        self.estimator = search.best_estimator_
-        return search.best_params_, float(search.best_score_), pd.DataFrame(search.cv_results_)
-
-    # Chọn ngưỡng trên điểm OOF
-    def find_best_threshold(
-        self,
-        X: Features,
-        y: Labels,
-        groups: Labels,
-        cv: Any,
-        max_target_fpr: float | None = Config.MAX_TARGET_FPR,
-    ) -> tuple[float, float, np.ndarray]:
-        y_arr = np.asarray(y)
-        oof_probs = cross_val_predict(
-            self.estimator,
-            X,
-            y_arr,
-            groups=groups,
-            cv=cv,
-            method="predict_proba",
-            n_jobs=1,
-        )[:, 1]
-
-        thresholds = np.round(np.arange(0.10, 0.91, 0.01), 2)
-        best_rank: tuple[int, float, float, float, float] | None = None
-        best_t = 0.5
-        best_f1 = 0.0
-
-        for t in thresholds:
-            y_pred = (oof_probs >= t).astype(int)
-            tn, fp, _, _ = confusion_matrix(y_arr, y_pred, labels=[0, 1]).ravel()
-            fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
-            f1 = float(f1_score(y_arr, y_pred, zero_division=0))
-            rec = float(recall_score(y_arr, y_pred, zero_division=0))
-
-            meets_fpr = 1 if (max_target_fpr is None or fpr <= max_target_fpr) else 0
-            rank = (meets_fpr, round(f1, 6), round(rec, 6), round(-fpr, 6), -abs(float(t) - 0.5))
-            if best_rank is None or rank > best_rank:
-                best_rank = rank
-                best_t = float(t)
-                best_f1 = f1
-
-        self.threshold = best_t
-        return self.threshold, best_f1, oof_probs
