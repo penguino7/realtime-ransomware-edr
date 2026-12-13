@@ -89,8 +89,7 @@ class Config:
 
     # 5. Huấn luyện
     RANDOM_STATE: int = 42
-    TEST_SIZE: float = 0.20
-    VAL_SIZE: float = 0.20
+    N_SPLITS: int = 5
 
     # 6. Đặc trưng ML (33)
     FEATURE_NAMES: List[str] = [

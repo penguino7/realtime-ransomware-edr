@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import joblib
 import numpy as np
@@ -16,13 +16,13 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import RandomizedSearchCV, cross_val_predict
 
-try:
-    from ..Core.Config import Config
-except (ImportError, ValueError):
-    from Src.Core.Config import Config
+from ..Core.Config import Config
+
+Features = pd.DataFrame | np.ndarray
+Labels = pd.Series | np.ndarray
 
 
-# Lớp cơ sở chung cho các mô hình phát hiện Ransomware
+# Giao diện chung cho mô hình phân loại
 class BaseRansomwareModel(ABC):
     def __init__(
         self,
@@ -32,32 +32,60 @@ class BaseRansomwareModel(ABC):
     ) -> None:
         self.estimator = estimator
         self.threshold = float(threshold)
-        self.feature_names = list(feature_names) if feature_names is not None else list(Config.FEATURE_NAMES)
+        if not 0 <= self.threshold <= 1:
+            raise ValueError("Ngưỡng dự đoán phải nằm trong [0, 1]")
+        self.feature_names = list(Config.FEATURE_NAMES if feature_names is None else feature_names)
 
-    # Không gian siêu tham số mặc định của từng mô hình
+    # Không gian tham số của từng mô hình
     @abstractmethod
     def default_param_grid(self) -> dict[str, list[Any]]:
         pass
 
-    # Huấn luyện mô hình trên tập dữ liệu đầu vào
-    def fit(self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray) -> "BaseRansomwareModel":
+    def fit(self, X: Features, y: Labels) -> Self:
         self.estimator.fit(X, y)
         return self
 
-    # Trả về xác suất dự đoán thuộc lớp Ransomware (nhãn 1)
-    def predict_proba(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
-        return self.estimator.predict_proba(X)[:, 1]
+    # Xác suất lớp ransomware
+    def predict_proba(self, X: Features) -> np.ndarray:
+        probs = self.estimator.predict_proba(X)
+        positive = np.flatnonzero(self.estimator.classes_ == 1)
+        if not positive.size:
+            return np.zeros(len(probs), dtype=float)
+        return probs[:, positive[0]]
 
-    # Dự đoán nhãn 0/1 dựa trên ngưỡng self.threshold
-    def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+    def predict(self, X: Features) -> np.ndarray:
         return (self.predict_proba(X) >= self.threshold).astype(int)
 
-    # Tìm bộ siêu tham số tối ưu bằng RandomizedSearchCV chấm điểm ROC-AUC
+    # Lưu cả ngưỡng và thứ tự đặc trưng
+    def save(self, filepath: str | Path) -> None:
+        path = Path(filepath)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "estimator": self.estimator,
+            "threshold": self.threshold,
+            "feature_names": self.feature_names,
+        }
+        joblib.dump(payload, path, compress=3)
+
+    @classmethod
+    def load(cls, filepath: str | Path) -> Self:
+        payload = joblib.load(filepath)
+        instance = cls.__new__(cls)
+        BaseRansomwareModel.__init__(
+            instance,
+            estimator=payload["estimator"],
+            threshold=payload["threshold"],
+            feature_names=payload.get("feature_names"),
+        )
+        return instance
+
+    # Baseline hiện tại của TrainModels.ipynb
+    # Chọn tham số theo ROC-AUC
     def tune(
         self,
-        X: pd.DataFrame | np.ndarray,
-        y: pd.Series | np.ndarray,
-        groups: pd.Series | np.ndarray,
+        X: Features,
+        y: Labels,
+        groups: Labels,
         cv: Any,
         n_iter: int = 20,
         param_distributions: dict[str, list[Any]] | None = None,
@@ -77,12 +105,12 @@ class BaseRansomwareModel(ABC):
         self.estimator = search.best_estimator_
         return search.best_params_, float(search.best_score_), pd.DataFrame(search.cv_results_)
 
-    # Trượt ngưỡng trên xác suất Out-of-Fold (ưu tiên FPR mục tiêu, tối ưu F1)
+    # Chọn ngưỡng trên điểm OOF
     def find_best_threshold(
         self,
-        X: pd.DataFrame | np.ndarray,
-        y: pd.Series | np.ndarray,
-        groups: pd.Series | np.ndarray,
+        X: Features,
+        y: Labels,
+        groups: Labels,
         cv: Any,
         max_target_fpr: float | None = 0.005,
     ) -> tuple[float, float, np.ndarray]:
@@ -119,16 +147,13 @@ class BaseRansomwareModel(ABC):
         self.threshold = best_t
         return self.threshold, best_f1, oof_probs
 
-    # Đánh giá các chỉ số phân loại trên tập dữ liệu đầu vào
-    def evaluate(self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray) -> dict[str, float]:
-        y_arr = np.asarray(y)
-        y_prob = self.predict_proba(X)
-        return self.evaluate_probs(y_arr, y_prob, self.threshold)
+    def evaluate(self, X: Features, y: Labels) -> dict[str, float]:
+        return self.evaluate_probs(y, self.predict_proba(X), self.threshold)
 
-    # Tính đầy đủ chỉ số từ xác suất dự đoán (dùng chung cho cả OOF và Test)
+    # Chỉ số theo tick cho OOF và Test
     @staticmethod
     def evaluate_probs(
-        y_true: pd.Series | np.ndarray,
+        y_true: Labels,
         y_prob: np.ndarray,
         threshold: float,
     ) -> dict[str, float]:
@@ -137,36 +162,14 @@ class BaseRansomwareModel(ABC):
         tn, fp, _, _ = confusion_matrix(y_arr, y_pred, labels=[0, 1]).ravel()
         fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
 
+        has_both_classes = len(np.unique(y_arr)) > 1
         return {
             "accuracy": float(accuracy_score(y_arr, y_pred)),
             "precision": float(precision_score(y_arr, y_pred, zero_division=0)),
             "recall": float(recall_score(y_arr, y_pred, zero_division=0)),
             "f1": float(f1_score(y_arr, y_pred, zero_division=0)),
             "fpr": fpr,
-            "roc_auc": float(roc_auc_score(y_arr, y_prob)) if len(np.unique(y_arr)) > 1 else 0.0,
-            "pr_auc": float(average_precision_score(y_arr, y_prob)) if len(np.unique(y_arr)) > 1 else 0.0,
+            "roc_auc": float(roc_auc_score(y_arr, y_prob)) if has_both_classes else 0.0,
+            "pr_auc": float(average_precision_score(y_arr, y_prob)) if has_both_classes else 0.0,
             "threshold": float(threshold),
         }
-
-    # Lưu mô hình, ngưỡng tối ưu và danh sách đặc trưng ra tệp
-    def save(self, filepath: Path) -> None:
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(
-            {
-                "estimator": self.estimator,
-                "threshold": self.threshold,
-                "feature_names": self.feature_names,
-            },
-            filepath,
-            compress=3,
-        )
-
-    # Nạp mô hình và ngưỡng đã lưu từ tệp
-    @classmethod
-    def load(cls, filepath: Path) -> "BaseRansomwareModel":
-        payload = joblib.load(filepath)
-        instance = cls.__new__(cls)
-        instance.estimator = payload["estimator"]
-        instance.threshold = float(payload["threshold"])
-        instance.feature_names = list(payload.get("feature_names", Config.FEATURE_NAMES))
-        return instance
