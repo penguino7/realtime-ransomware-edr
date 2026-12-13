@@ -91,7 +91,14 @@ class Config:
     RANDOM_STATE: int = 42
     N_SPLITS: int = 5
 
-    # 6. Đặc trưng ML (33)
+    # 6. Xác nhận và đánh giá
+    CONFIRM_WINDOW: int = 3
+    CONFIRM_REQUIRED: int = 2
+    MAX_TARGET_FPR: float = 0.005
+    EDR_TICKS: tuple[int, ...] = (1, 3, 5, 10)
+    EDS_ALPHA: float = 0.8
+
+    # 7. Đặc trưng ML (33)
     FEATURE_NAMES: List[str] = [
         # Short Window (16)
         "short_duration_sec",

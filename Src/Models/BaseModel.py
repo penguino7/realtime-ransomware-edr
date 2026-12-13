@@ -5,15 +5,7 @@ from typing import Any, Self
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    accuracy_score,
-    average_precision_score,
-    confusion_matrix,
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
+from sklearn.metrics import confusion_matrix, f1_score, recall_score
 from sklearn.model_selection import RandomizedSearchCV, cross_val_predict
 
 from ..Core.Config import Config
@@ -112,7 +104,7 @@ class BaseRansomwareModel(ABC):
         y: Labels,
         groups: Labels,
         cv: Any,
-        max_target_fpr: float | None = 0.005,
+        max_target_fpr: float | None = Config.MAX_TARGET_FPR,
     ) -> tuple[float, float, np.ndarray]:
         y_arr = np.asarray(y)
         oof_probs = cross_val_predict(
@@ -146,30 +138,3 @@ class BaseRansomwareModel(ABC):
 
         self.threshold = best_t
         return self.threshold, best_f1, oof_probs
-
-    def evaluate(self, X: Features, y: Labels) -> dict[str, float]:
-        return self.evaluate_probs(y, self.predict_proba(X), self.threshold)
-
-    # Chỉ số theo tick cho OOF và Test
-    @staticmethod
-    def evaluate_probs(
-        y_true: Labels,
-        y_prob: np.ndarray,
-        threshold: float,
-    ) -> dict[str, float]:
-        y_arr = np.asarray(y_true)
-        y_pred = (np.asarray(y_prob, dtype=float) >= threshold).astype(int)
-        tn, fp, _, _ = confusion_matrix(y_arr, y_pred, labels=[0, 1]).ravel()
-        fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
-
-        has_both_classes = len(np.unique(y_arr)) > 1
-        return {
-            "accuracy": float(accuracy_score(y_arr, y_pred)),
-            "precision": float(precision_score(y_arr, y_pred, zero_division=0)),
-            "recall": float(recall_score(y_arr, y_pred, zero_division=0)),
-            "f1": float(f1_score(y_arr, y_pred, zero_division=0)),
-            "fpr": fpr,
-            "roc_auc": float(roc_auc_score(y_arr, y_prob)) if has_both_classes else 0.0,
-            "pr_auc": float(average_precision_score(y_arr, y_prob)) if has_both_classes else 0.0,
-            "threshold": float(threshold),
-        }
