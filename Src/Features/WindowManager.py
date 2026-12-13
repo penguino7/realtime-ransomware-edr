@@ -89,18 +89,32 @@ class _GroupBuffer:
         if path in self.baseline_map:
             return self.baseline_map[path]
 
-        # Thử cắt phần đuôi mở rộng nối thêm (a.docx.locked -> a.docx)
-        fname = os.path.basename(path)
-        if "." in fname:
-            stripped = path.rsplit(".", 1)[0]
-            if stripped in self.baseline_map:
-                return self.baseline_map[stripped]
+        # 1. Thử cắt dần từng đuôi nối thêm từ phải sang trái trong baseline_map
+        #    (khớp cả đuôi đơn a.docx.locked lẫn đuôi đa chấm Phobos/Thanos như a.sqlite.id[...].[email].eight)
+        slash_idx = path.rfind("\\")
+        cur = path
+        while True:
+            dot_idx = cur.rfind(".")
+            if dot_idx <= slash_idx:
+                break
+            cur = cur[:dot_idx]
+            val = self.baseline_map.get(cur)
+            if val is not None:
+                return val
 
-        # Thử tra cùng thư mục + cùng stem gốc (a.docx -> a.locked)
+        # 2. Nếu đuôi gốc đã bị thay thế hoàn toàn (a.docx -> a.locked hoặc a.id[...].[email].eight),
+        #    tra theo (parent, stem) từ dài xuống ngắn trong baseline_by_dir_stem
         parent = os.path.dirname(path)
-        stem, _ = os.path.splitext(fname)
-        if stem:
-            return self.baseline_by_dir_stem.get((parent, stem))
+        cur_name = path[slash_idx + 1 :]
+        while True:
+            dot_idx = cur_name.rfind(".")
+            if dot_idx <= 0:
+                break
+            cur_name = cur_name[:dot_idx]
+            val = self.baseline_by_dir_stem.get((parent, cur_name))
+            if val is not None:
+                return val
+
         return None
 
     def _slice_recent_window(self, file_limit: int) -> Dict[str, Any]:
