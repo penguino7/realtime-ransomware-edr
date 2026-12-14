@@ -10,9 +10,14 @@
 // Nhãn 4 byte pool tag cho bộ nhớ hàng đợi giao tiếp
 #define COMM_POOL_TAG 'MMOC'
 
-// Sao chép IRP_RECORD vào hàng đợi và đánh thức Worker Thread gửi qua Communication Port lên User mode
-// Worker Thread là luồng chạy ngầm riêng biệt do driver tạo ra , luôn chạy ở mức an toàn nhất ( IRQL = 0)
-// chuyên đi lấy dữ liệu từ hàng đợi và gửi lên user mode
+// 0 nếu chưa kết nối hoặc phiên hiện tại không hỗ trợ loại sự kiện.
+ULONGLONG DriverComm_GetSession(_In_ BOOLEAN LifecycleOnly);
+NTSTATUS DriverComm_SendRecord(_In_ ULONGLONG Session, _In_ const IRP_RECORD *Record);
 
-NTSTATUS DriverComm_SendRecord(_In_ const IRP_RECORD *Record);
+// Chỉ xếp hàng, không đợi UserAgent. Image phải ở vùng nhớ nonpaged.
+VOID DriverComm_SendLifecycle(
+    _In_ ULONGLONG Session, _In_ UCHAR Op, _In_ ULONG Pid, _In_ ULONG Gid,
+    _In_ ULONG ParentPid, _In_reads_opt_(ImageChars) const WCHAR *Image,
+    _In_ USHORT ImageChars);
+
 #endif

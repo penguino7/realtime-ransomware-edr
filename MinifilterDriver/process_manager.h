@@ -25,16 +25,12 @@ VOID ProcessNotifyCallback(
     _In_ HANDLE ProcessId,
     _Inout_opt_ PPS_CREATE_NOTIFY_INFO CreateInfo);
 
-// Tra cứu GroupId của 1 processId
-// Trả về GID_INVALID nếu PID ko tồn tại trong bảng hoặc thuộc tiến trình được bỏ qua
-ULONG ProcessManager_GetGidByPid(
-    _In_ ULONG ProcessId);
+typedef struct _PROCESS_GROUP *PPROCESS_GROUP;
 
-// Kiểm tra xem một GroupId có đang nằm trong blacklist hay ko
-// trả về true nếu bị chặn và false nếu được phép hoạt động
-
-BOOLEAN ProcessManager_IsGidBlacklisted(
-    _In_ ULONG GroupId);
+// Mỗi lần trả về một nhóm phải có đúng một lần EndIo.
+PPROCESS_GROUP ProcessManager_BeginIo(
+    _In_ ULONG ProcessId, _Out_ PULONG GroupId, _Out_ PBOOLEAN Blocked);
+VOID ProcessManager_EndIo(_In_ PPROCESS_GROUP Group);
 
 // Thêm hoặc gỡ một GroupId khỏi danh sách đen (gọi từ PortMessageNotify).
 // - Block == TRUE:  Khóa toàn bộ I/O của GID này (CMD_BLOCK_GID).

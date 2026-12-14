@@ -1,11 +1,22 @@
 #include "process_manager.h"
 
-// node lưu ánh xạ Pid -> Gid
+#include "driver_entry.h"
+
+struct _PROCESS_GROUP
+{
+    LIST_ENTRY ListEntry;
+    ULONG GroupId;
+    ULONG ActiveProcessCount;
+    ULONG PendingIoCount;
+    ULONGLONG ClosingSession; // Phiên V2 khi PID cuối thoát, giữ tới khi hết I/O.
+};
+
 typedef struct _PROCESS_NODE
 {
-    LIST_ENTRY ListEntry; // danh sách liên kết đôi vòng
+    LIST_ENTRY ListEntry;
     ULONG ProcessId;
-    ULONG GroupId;
+    PEPROCESS Identity; // Chỉ so sánh khi PID được dùng lại.
+    PPROCESS_GROUP Group;
     BOOLEAN BreakInheritance;
 } PROCESS_NODE, *PPROCESS_NODE;
 
@@ -17,6 +28,7 @@ typedef struct _BLACKLIST_NODE
 } BLACKLIST_NODE, *PBLACKLIST_NODE;
 
 static LIST_ENTRY gProcessListHead;
+static LIST_ENTRY gGroupListHead;
 static LIST_ENTRY gBlacklistHead;
 static KSPIN_LOCK gProcessLock;
 static ULONG gNextGroupId = 0; // dùng AllocateUniqueGidLocked để tăng biến đếm này
@@ -63,16 +75,11 @@ static BOOLEAN IsGroupIdInUseLocked(_In_ ULONG GroupId)
         return TRUE;
     }
 
-    // Nếu còn ít nhất 1 tiến trình đang chạy mang gid này -> ko đc cấp trùng
-    PLIST_ENTRY currentNode = gProcessListHead.Flink;
-    while (currentNode != &gProcessListHead)
+    // Giữ cả GID đang chờ I/O sau khi PID cuối đã thoát.
+    for (PLIST_ENTRY link = gGroupListHead.Flink; link != &gGroupListHead; link = link->Flink)
     {
-        PPROCESS_NODE node = CONTAINING_RECORD(currentNode, PROCESS_NODE, ListEntry);
-        if (node->GroupId == GroupId)
-        {
-            return TRUE;
-        }
-        currentNode = currentNode->Flink;
+        PPROCESS_GROUP group = CONTAINING_RECORD(link, struct _PROCESS_GROUP, ListEntry);
+        if (group->GroupId == GroupId) return TRUE;
     }
     return FALSE;
 }
@@ -191,7 +198,7 @@ static BOOLEAN IsCoreSystemProcess(
     static UNICODE_STRING sysRootCsrss = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\csrss.exe");
     static UNICODE_STRING volCsrss = RTL_CONSTANT_STRING(L"\\Windows\\System32\\csrss.exe");
 
-        if (MatchesSystemImagePath(ImageFileName, &sysRootSmss, &volSmss) || MatchesSystemImagePath(ImageFileName, &sysRootCsrss, &volCsrss))
+    if (MatchesSystemImagePath(ImageFileName, &sysRootSmss, &volSmss) || MatchesSystemImagePath(ImageFileName, &sysRootCsrss, &volCsrss))
     {
         return TRUE;
     }
@@ -221,6 +228,7 @@ static BOOLEAN IsInheritanceBreaker(_In_opt_ PCUNICODE_STRING ImageFileName)
 NTSTATUS ProcessManager_Init(VOID)
 {
     InitializeListHead(&gProcessListHead);
+    InitializeListHead(&gGroupListHead);
     InitializeListHead(&gBlacklistHead);
     KeInitializeSpinLock(&gProcessLock);
     gNextGroupId = 0;
@@ -240,6 +248,13 @@ VOID ProcessManager_Cleanup(VOID)
         PPROCESS_NODE node = CONTAINING_RECORD(currentNode, PROCESS_NODE, ListEntry);
         ExFreePoolWithTag(node, PROC_POOL_TAG);
     }
+    while (!IsListEmpty(&gGroupListHead))
+    {
+        PLIST_ENTRY link = RemoveHeadList(&gGroupListHead);
+        PPROCESS_GROUP group = CONTAINING_RECORD(link, struct _PROCESS_GROUP, ListEntry);
+        NT_ASSERT(group->PendingIoCount == 0);
+        ExFreePoolWithTag(group, PROC_POOL_TAG);
+    }
     // Don sạch danh sách Blacklist
     while (!IsListEmpty(&gBlacklistHead))
     {
@@ -251,135 +266,147 @@ VOID ProcessManager_Cleanup(VOID)
     KeReleaseSpinLock(&gProcessLock, oldIrql);
 }
 
-// callback khi có 1 tiến trình mới
+// Chỉ gọi dưới gProcessLock. Nhóm rời danh sách khi cả hai bộ đếm về 0.
+static PPROCESS_GROUP DetachFinishedGroupLocked(_In_ PPROCESS_GROUP Group)
+{
+    if (Group->ActiveProcessCount || Group->PendingIoCount) return NULL;
+
+    DriverComm_SendLifecycle(Group->ClosingSession, OP_GROUP_EXIT, 0, Group->GroupId, 0, NULL, 0);
+    RemoveEntryList(&Group->ListEntry);
+    return Group;
+}
+
+static PPROCESS_GROUP RemoveProcessLocked(_In_ PPROCESS_NODE Node, _In_ ULONGLONG Session)
+{
+    PPROCESS_GROUP group = Node->Group;
+    RemoveEntryList(&Node->ListEntry);
+    DriverComm_SendLifecycle(Session, OP_PROCESS_EXIT, Node->ProcessId, group->GroupId, 0, NULL, 0);
+    NT_ASSERT(group->ActiveProcessCount > 0);
+    if (--group->ActiveProcessCount != 0) return NULL;
+
+    group->ClosingSession = Session;
+    return DetachFinishedGroupLocked(group);
+}
 
 VOID ProcessNotifyCallback(
     _Inout_ PEPROCESS Process,
     _In_ HANDLE ProcessId,
     _Inout_opt_ PPS_CREATE_NOTIFY_INFO CreateInfo)
 {
-    UNREFERENCED_PARAMETER(Process);
-    ULONG pid = HandleToUlong(ProcessId);
-
+    ULONG pid = HandleToULong(ProcessId);
     KIRQL oldIrql;
-
-    // Tiến trình kết thúc -> tìm và xóa node
+    PPROCESS_GROUP finished = NULL;
+    ULONGLONG session = DriverComm_GetSession(TRUE);
 
     if (CreateInfo == NULL)
     {
         KeAcquireSpinLock(&gProcessLock, &oldIrql);
         PPROCESS_NODE node = FindProcessNodeLocked(pid);
-        if (node != NULL)
-        {
-            RemoveEntryList(&node->ListEntry);
-        }
+        if (node && node->Identity == Process)
+            finished = RemoveProcessLocked(node, session);
+        else
+            node = NULL;
         KeReleaseSpinLock(&gProcessLock, oldIrql);
 
-        if (node != NULL)
-        {
-            ExFreePoolWithTag(node, PROC_POOL_TAG);
-        }
+        if (node) ExFreePoolWithTag(node, PROC_POOL_TAG);
+        if (finished) ExFreePoolWithTag(finished, PROC_POOL_TAG);
         return;
     }
 
-    // Tiến trình mới khởi tạo
-
-    // Kiếm tra xem có phải tiến trình core của hệ thống không
-    if (IsCoreSystemProcess(pid, CreateInfo->ImageFileName))
-    {
+    if (!NT_SUCCESS(CreateInfo->CreationStatus) || IsCoreSystemProcess(pid, CreateInfo->ImageFileName))
         return;
-    }
 
-    BOOLEAN breakInherit = IsInheritanceBreaker(CreateInfo->ImageFileName);
     ULONG parentPid = HandleToULong(CreateInfo->ParentProcessId);
-    PPROCESS_NODE newNode = (PPROCESS_NODE)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        sizeof(PROCESS_NODE),
-        PROC_POOL_TAG);
-    if (newNode == NULL)
+    PPROCESS_NODE node = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*node), PROC_POOL_TAG);
+    if (!node) return;
+    node->ProcessId = pid;
+    node->Identity = Process;
+    node->BreakInheritance = IsInheritanceBreaker(CreateInfo->ImageFileName);
+
+    // Sao chép tên trước khi nâng IRQL.
+    WCHAR image[MAX_PATH_CHARS];
+    USHORT chars = 0;
+    if (session && CreateInfo->ImageFileName && CreateInfo->ImageFileName->Buffer)
     {
+        chars = (USHORT)min(CreateInfo->ImageFileName->Length / sizeof(WCHAR), MAX_PATH_CHARS - 1);
+        RtlCopyMemory(image, CreateInfo->ImageFileName->Buffer, chars * sizeof(WCHAR));
+    }
+
+    PPROCESS_GROUP candidate = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*candidate), PROC_POOL_TAG);
+    KeAcquireSpinLock(&gProcessLock, &oldIrql);
+    PPROCESS_NODE existing = FindProcessNodeLocked(pid);
+    if (existing && existing->Identity == Process)
+    {
+        KeReleaseSpinLock(&gProcessLock, oldIrql);
+        if (candidate) ExFreePoolWithTag(candidate, PROC_POOL_TAG);
+        ExFreePoolWithTag(node, PROC_POOL_TAG);
         return;
     }
+    if (existing) finished = RemoveProcessLocked(existing, session);
 
-    // Khóa spinlock để tra cứu pid của cha và chèn node mới
-    KeAcquireSpinLock(&gProcessLock, &oldIrql);
-
-    // nếu mà còn node cũ ứng với pid đó thì xóa cái node cũ đi
-    PPROCESS_NODE existing = FindProcessNodeLocked(pid);
-    if (existing != NULL)
+    PPROCESS_NODE parent = FindProcessNodeLocked(parentPid);
+    if (parent && !parent->BreakInheritance)
     {
-        RemoveEntryList(&existing->ListEntry);
+        node->Group = parent->Group;
     }
-    PPROCESS_NODE parentNode = FindProcessNodeLocked(parentPid);
-
-    ULONG assignedGid;
-
-    if (parentNode != NULL && !parentNode->BreakInheritance)
-    { // kế thừa gid từ tiến trình cha
-        assignedGid = parentNode->GroupId;
-    }
-    else
+    else if (candidate)
     {
-        // chưa có tiến trình cha hoặc là các tiến trình chung như explorer , service -> cấp gid mới
-        assignedGid = AllocateUniqueGidLocked();
+        candidate->GroupId = AllocateUniqueGidLocked();
+        InsertTailList(&gGroupListHead, &candidate->ListEntry);
+        node->Group = candidate;
+        candidate = NULL;
     }
 
-    newNode->ProcessId = pid;
-    newNode->GroupId = assignedGid;
-    newNode->BreakInheritance = breakInherit;
-
-    InsertTailList(&gProcessListHead, &newNode->ListEntry);
-
+    if (node->Group)
+    {
+        node->Group->ActiveProcessCount++;
+        InsertTailList(&gProcessListHead, &node->ListEntry);
+        DriverComm_SendLifecycle(session, OP_PROCESS_CREATE, pid, node->Group->GroupId,
+                                 parentPid, chars ? image : NULL, chars);
+        node = NULL; // Danh sách đã nhận quyền sở hữu.
+    }
     KeReleaseSpinLock(&gProcessLock, oldIrql);
 
-    if (existing != NULL)
-    {
-        ExFreePoolWithTag(existing, PROC_POOL_TAG);
-    }
+    if (existing) ExFreePoolWithTag(existing, PROC_POOL_TAG);
+    if (finished) ExFreePoolWithTag(finished, PROC_POOL_TAG);
+    if (candidate) ExFreePoolWithTag(candidate, PROC_POOL_TAG);
+    if (node) ExFreePoolWithTag(node, PROC_POOL_TAG);
 }
 
-// Lấy Gid từ Pid
-ULONG ProcessManager_GetGidByPid(_In_ ULONG ProcessId)
+PPROCESS_GROUP ProcessManager_BeginIo(
+    _In_ ULONG ProcessId, _Out_ PULONG GroupId, _Out_ PBOOLEAN Blocked)
 {
-    if (ProcessId == 0 || ProcessId == 4)
-    {
-        return GID_INVALID;
-    }
-
-    ULONG gid = GID_INVALID;
     KIRQL oldIrql;
+    PPROCESS_GROUP group = NULL;
+    *GroupId = GID_INVALID;
+    *Blocked = FALSE;
 
+    // Tra PID và giữ nhóm trong cùng một lần khóa.
     KeAcquireSpinLock(&gProcessLock, &oldIrql);
-
     PPROCESS_NODE node = FindProcessNodeLocked(ProcessId);
-    if (node != NULL)
+    if (node)
     {
-        gid = node->GroupId;
+        *GroupId = node->Group->GroupId;
+        *Blocked = FindBlackListNodeLocked(*GroupId) != NULL;
+        if (!*Blocked)
+        {
+            group = node->Group;
+            group->PendingIoCount++;
+        }
     }
-
     KeReleaseSpinLock(&gProcessLock, oldIrql);
-    return gid;
+    return group;
 }
 
-// Check xem gid đang ở trong blacklist ko
-BOOLEAN ProcessManager_IsGidBlacklisted(_In_ ULONG GroupId)
+VOID ProcessManager_EndIo(_In_ PPROCESS_GROUP Group)
 {
-    if (GroupId == GID_INVALID)
-    {
-        return FALSE;
-    }
-
-    BOOLEAN isBlocked = FALSE;
     KIRQL oldIrql;
-
     KeAcquireSpinLock(&gProcessLock, &oldIrql);
-    if (FindBlackListNodeLocked(GroupId) != NULL)
-    {
-        isBlocked = TRUE;
-    }
-
+    NT_ASSERT(Group->PendingIoCount > 0);
+    Group->PendingIoCount--;
+    PPROCESS_GROUP finished = DetachFinishedGroupLocked(Group);
     KeReleaseSpinLock(&gProcessLock, oldIrql);
-    return isBlocked;
+    if (finished) ExFreePoolWithTag(finished, PROC_POOL_TAG);
 }
 
 // hàm thêm / gỡ blacklist node

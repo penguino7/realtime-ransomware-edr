@@ -8,13 +8,13 @@
 typedef struct _FILTER_IO_CONTEXT
 {
     IRP_RECORD Record;
+    PPROCESS_GROUP Group;
+    ULONGLONG Session;
     PFLT_FILE_NAME_INFORMATION NameInfo;
     BOOLEAN DeleteOnClose;
 } FILTER_IO_CONTEXT, *PFILTER_IO_CONTEXT;
 
-// Hàm dọn dẹp chung cho tất cả Pre-op , được gọi sau ghi gửi xog bản ghi hoặc driver unload
-//-> phải dọn dẹp nếu ko non page sẽ ngày càng đầy -> tốn bộ nhớ
-
+// Chỉ thả nhóm sau khi xếp bản ghi I/O hoặc hủy thao tác.
 static VOID FilterFreeContext(_In_opt_ PFILTER_IO_CONTEXT Ctx)
 {
     if (Ctx == NULL)
@@ -28,6 +28,7 @@ static VOID FilterFreeContext(_In_opt_ PFILTER_IO_CONTEXT Ctx)
         Ctx->NameInfo = NULL;
     }
 
+    ProcessManager_EndIo(Ctx->Group);
     ExFreePoolWithTag(Ctx, FILTER_POOL_TAG);
 }
 
@@ -60,70 +61,6 @@ static VOID FilterCopyUnicodeString(
         RtlCopyMemory(Dest, Src->Buffer, copyChars * sizeof(WCHAR));
     }
     Dest[copyChars] = L'\0';
-}
-
-// Hàm kiếm tra trước khi chuyển gói IRP xuống tầng dưới
-static BOOLEAN FilterCommonPreCheck(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _Out_ PULONG OutPid,
-    _Out_ PULONG OutGid,
-    _Out_ PFLT_PREOP_CALLBACK_STATUS OutStatus)
-{
-    ULONG pid;
-    ULONG gid;
-
-    *OutPid = 0;
-    *OutGid = GID_INVALID;
-    *OutStatus = FLT_PREOP_SUCCESS_NO_CALLBACK;
-
-    // 1.Bỏ qua I/O xuất phát từ kernel mode
-    if (Data->RequestorMode == KernelMode)
-    {
-        return FALSE;
-    }
-
-    // 2.Tra gid & chặn blacklist trước -> ở mọi mức irql , chặn cả fast i/o và nested i/o
-    pid = FltGetRequestorProcessId(Data);
-    gid = ProcessManager_GetGidByPid(pid);
-
-    if (gid == GID_INVALID)
-    {
-        return FALSE;
-    }
-
-    if (ProcessManager_IsGidBlacklisted(gid))
-    {
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        *OutStatus = FLT_PREOP_COMPLETE;
-        return FALSE;
-    }
-
-    // 3. Lọc an toàn để thu thập log
-    // Nếu là Fast I/O thì ép sang IRP
-    if (FLT_IS_FASTIO_OPERATION(Data))
-    {
-        *OutStatus = FLT_PREOP_DISALLOW_FASTIO;
-        return FALSE;
-    }
-    // Các thao tác khác ko phải irp -> bỏ qua
-    if (!FLT_IS_IRP_OPERATION(Data))
-    {
-        return FALSE;
-    }
-    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO))
-    {
-        return FALSE;
-    }
-
-    if (IoGetTopLevelIrp() != NULL || KeGetCurrentIrql() > APC_LEVEL)
-    {
-        return FALSE;
-    }
-
-    *OutPid = pid;
-    *OutGid = gid;
-    return TRUE;
 }
 
 // Hàm lấy con trỏ vùng nhớ kernel hợp lệ để đọc dữ liệu của IRP Read/Write cho việc tính entropy
@@ -258,14 +195,12 @@ static PFILTER_IO_CONTEXT FilterCreateIoContext(
 }
 
 // Pre Create Operation Callback
-static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreCreate(
+static FLT_PREOP_CALLBACK_STATUS PrepareCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Outptr_result_maybenull_ PVOID *CompletionContext)
+    _Outptr_result_maybenull_ PVOID *CompletionContext,
+    _In_ ULONG pid, _In_ ULONG gid)
 {
-    ULONG pid;
-    ULONG gid;
-    FLT_PREOP_CALLBACK_STATUS earlyStatus;
     ULONG options;
     ULONG createDisposition;
     ULONG createOptions;
@@ -275,12 +210,6 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreCreate(
     PFILTER_IO_CONTEXT ctx;
 
     UNREFERENCED_PARAMETER(FltObjects);
-    *CompletionContext = NULL;
-
-    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
-    {
-        return earlyStatus;
-    }
 
     options = Data->Iopb->Parameters.Create.Options;
     createDisposition = (options >> 24) & 0xFF;
@@ -370,7 +299,7 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostCreate(
     ctx->Record.OperationType = ctx->DeleteOnClose ? OP_DELETE : OP_CREATE;
 
     // Đẩy Record lên cho user agent và giải phòng vùng nhớ
-    (VOID) DriverComm_SendRecord(&ctx->Record);
+    (VOID) DriverComm_SendRecord(ctx->Session, &ctx->Record);
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
@@ -418,26 +347,18 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostCreate(
 
 // pre write operation callback
 
-static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreWrite(
+static FLT_PREOP_CALLBACK_STATUS PrepareWrite(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Outptr_result_maybenull_ PVOID *CompletionContext)
+    _Outptr_result_maybenull_ PVOID *CompletionContext,
+    _In_ ULONG pid, _In_ ULONG gid)
 {
-    ULONG pid;
-    ULONG gid;
-    FLT_PREOP_CALLBACK_STATUS earlyStatus;
     PFILTER_IO_CONTEXT ctx;
     PUCHAR mappedBuf;
     ULONG bufLen = 0;
     ULONG sampleLen;
 
     UNREFERENCED_PARAMETER(FltObjects);
-    *CompletionContext = NULL;
-
-    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
-    {
-        return earlyStatus;
-    }
 
     if (Data->Iopb->Parameters.Write.Length == 0)
     {
@@ -491,30 +412,21 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostWrite(
     ctx->Record.DataLength.QuadPart = (LONGLONG)Data->IoStatus.Information;
 
     // gửi irp lên user agent
-    (VOID) DriverComm_SendRecord(&ctx->Record);
+    (VOID) DriverComm_SendRecord(ctx->Session, &ctx->Record);
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
 // 2 hàm callback pre và post read operation
 // pre callback
-static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreRead(
+static FLT_PREOP_CALLBACK_STATUS PrepareRead(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Outptr_result_maybenull_ PVOID *CompletionContext)
+    _Outptr_result_maybenull_ PVOID *CompletionContext,
+    _In_ ULONG pid, _In_ ULONG gid)
 {
-    ULONG pid;
-    ULONG gid;
-    FLT_PREOP_CALLBACK_STATUS earlyStatus;
     PFILTER_IO_CONTEXT ctx;
     UNREFERENCED_PARAMETER(FltObjects);
-    *CompletionContext = NULL;
-
-    // Chặn chung
-    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
-    {
-        return earlyStatus;
-    }
     if (Data->Iopb->Parameters.Read.Length == 0)
     {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -573,7 +485,7 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI SafePostRead(
 
     ctx->Record.DataLength.QuadPart = (LONGLONG)byteRead;
 
-    (VOID) DriverComm_SendRecord(&ctx->Record);
+    (VOID) DriverComm_SendRecord(ctx->Session, &ctx->Record);
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
@@ -603,7 +515,7 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostRead(
     if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart != 0)
     {
         ctx->Record.DataLength.QuadPart = (LONGLONG)Data->IoStatus.Information;
-        (VOID) DriverComm_SendRecord(&ctx->Record);
+        (VOID) DriverComm_SendRecord(ctx->Session, &ctx->Record);
         FilterFreeContext(ctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
@@ -625,25 +537,17 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostRead(
 
 // pre set information call back
 
-static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreSetInformation(
+static FLT_PREOP_CALLBACK_STATUS PrepareSetInformation(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Outptr_result_maybenull_ PVOID *CompletionContext)
+    _Outptr_result_maybenull_ PVOID *CompletionContext,
+    _In_ ULONG pid, _In_ ULONG gid)
 {
-    ULONG pid;
-    ULONG gid;
-    FLT_PREOP_CALLBACK_STATUS earlyStatus;
     FILE_INFORMATION_CLASS infoClass;
     ULONG bufLen;
     PVOID infoBuf;
     PFILTER_IO_CONTEXT ctx = NULL;
 
-    *CompletionContext = NULL;
-
-    if (!FilterCommonPreCheck(Data, &pid, &gid, &earlyStatus))
-    {
-        return earlyStatus;
-    }
 
     infoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
     bufLen = Data->Iopb->Parameters.SetFileInformation.Length;
@@ -757,15 +661,75 @@ static FLT_POSTOP_CALLBACK_STATUS FLTAPI MiniPostSetInformation(
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    (VOID) DriverComm_SendRecord(&ctx->Record);
+    (VOID) DriverComm_SendRecord(ctx->Session, &ctx->Record);
     FilterFreeContext(ctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
-// Bảng đăng ký 4 cặp Pre/Post Callback truyền cho FltRegisterFilter trong driver_entry.c
+// Giữ nhóm từ lúc tra PID. Chỉ chuyển quyền giữ sang post-op nếu có context.
+static FLT_PREOP_CALLBACK_STATUS FLTAPI MiniPreOperation(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Outptr_result_maybenull_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+    if (Data->RequestorMode == KernelMode) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONGLONG session = DriverComm_GetSession(FALSE);
+    ULONG pid = FltGetRequestorProcessId(Data);
+    ULONG gid;
+    BOOLEAN blocked;
+    PPROCESS_GROUP group = ProcessManager_BeginIo(pid, &gid, &blocked);
+    if (blocked)
+    {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+    if (!group) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    FLT_PREOP_CALLBACK_STATUS status = FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if (session && FLT_IS_FASTIO_OPERATION(Data))
+    {
+        status = FLT_PREOP_DISALLOW_FASTIO;
+    }
+    else if (session && FLT_IS_IRP_OPERATION(Data) &&
+             !FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO) &&
+             KeGetCurrentIrql() <= APC_LEVEL && IoGetTopLevelIrp() == NULL)
+    {
+        switch (Data->Iopb->MajorFunction)
+        {
+        case IRP_MJ_CREATE:
+            status = PrepareCreate(Data, FltObjects, CompletionContext, pid, gid);
+            break;
+        case IRP_MJ_WRITE:
+            status = PrepareWrite(Data, FltObjects, CompletionContext, pid, gid);
+            break;
+        case IRP_MJ_READ:
+            status = PrepareRead(Data, FltObjects, CompletionContext, pid, gid);
+            break;
+        case IRP_MJ_SET_INFORMATION:
+            status = PrepareSetInformation(Data, FltObjects, CompletionContext, pid, gid);
+            break;
+        }
+    }
+
+    if (status == FLT_PREOP_SUCCESS_WITH_CALLBACK)
+    {
+        PFILTER_IO_CONTEXT ctx = *CompletionContext;
+        ctx->Group = group;
+        ctx->Session = session;
+    }
+    else
+    {
+        ProcessManager_EndIo(group);
+    }
+    return status;
+}
+
 CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
-    {IRP_MJ_CREATE, 0, MiniPreCreate, MiniPostCreate},
-    {IRP_MJ_READ, 0, MiniPreRead, MiniPostRead},
-    {IRP_MJ_WRITE, 0, MiniPreWrite, MiniPostWrite},
-    {IRP_MJ_SET_INFORMATION, 0, MiniPreSetInformation, MiniPostSetInformation},
+    {IRP_MJ_CREATE, 0, MiniPreOperation, MiniPostCreate},
+    {IRP_MJ_READ, 0, MiniPreOperation, MiniPostRead},
+    {IRP_MJ_WRITE, 0, MiniPreOperation, MiniPostWrite},
+    {IRP_MJ_SET_INFORMATION, 0, MiniPreOperation, MiniPostSetInformation},
     {IRP_MJ_OPERATION_END}};

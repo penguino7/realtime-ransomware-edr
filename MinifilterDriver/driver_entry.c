@@ -15,7 +15,23 @@ typedef struct _COMM_QUEUE_NODE
 // Biến toàn cục quản lý vòng đời Filter, Port và Hàng đợi
 static PFLT_FILTER gFilterHandle = NULL;
 static PFLT_PORT gServerPort = NULL;
-static PFLT_PORT gClientPort = NULL;
+// gQueueLock bảo vệ kết nối hiện tại và hàng đợi. Không lấy gProcessLock khi đang giữ nó.
+typedef struct _CLIENT_SESSION
+{
+    PFLT_PORT Port;
+    EX_RUNDOWN_REF Sends;
+    ULONGLONG Id;
+    ULONG Version;
+    BOOLEAN Closing;
+} CLIENT_SESSION, *PCLIENT_SESSION;
+
+static PCLIENT_SESSION gClient = NULL;
+static ULONGLONG gNextSession = 0;
+static volatile LONG64 gDroppedIo;
+static volatile LONG64 gDroppedLifecycle;
+
+// Dành chỗ cho sự kiện vòng đời khi V2 nhận nhiều I/O.
+#define LIFECYCLE_RESERVE 32
 
 static LIST_ENTRY gQueueHead;
 static ULONG gQueueCount = 0;
@@ -29,9 +45,10 @@ static BOOLEAN gProcessManagerInitialized = FALSE;
 static BOOLEAN gProcessNotifyRegistered = FALSE;
 
 // Lấy và gỡ 1 node đầu hàng đợi dưới khóa SpinLock (trả về NULL nếu hàng đợi rỗng)
-static PCOMM_QUEUE_NODE DriverComm_PopNode(VOID)
+static PCOMM_QUEUE_NODE DriverComm_PopNode(_Out_opt_ PCLIENT_SESSION *Client)
 {
     PCOMM_QUEUE_NODE node = NULL;
+    if (Client) *Client = NULL;
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&gQueueLock, &oldIrql);
@@ -39,6 +56,8 @@ static PCOMM_QUEUE_NODE DriverComm_PopNode(VOID)
     {
         PLIST_ENTRY entry = RemoveHeadList(&gQueueHead);
         node = CONTAINING_RECORD(entry, COMM_QUEUE_NODE, Link);
+        if (Client && gClient && !gClient->Closing && ExAcquireRundownProtection(&gClient->Sends))
+            *Client = gClient;
         if (gQueueCount > 0)
         {
             gQueueCount--;
@@ -59,64 +78,112 @@ static VOID DriverComm_DrainQueue(VOID)
         return;
     }
 
-    while ((node = DriverComm_PopNode()) != NULL)
+    while ((node = DriverComm_PopNode(NULL)) != NULL)
     {
         ExFreePoolWithTag(node, COMM_POOL_TAG);
     }
 }
 
-// Đẩy bản ghi IRP_RECORD vào hàng đợi có giới hạn (không block callback I/O)
-NTSTATUS DriverComm_SendRecord(
-    _In_ const IRP_RECORD *Record)
+ULONGLONG DriverComm_GetSession(_In_ BOOLEAN LifecycleOnly)
 {
-    PCOMM_QUEUE_NODE node;
-    KIRQL oldIrql;
+    KIRQL irql;
+    ULONGLONG id = 0;
+    KeAcquireSpinLock(&gQueueLock, &irql);
+    if (gClient && !gClient->Closing &&
+        (!LifecycleOnly || gClient->Version == RANSOM_PROTOCOL_LIFECYCLE))
+        id = gClient->Id;
+    KeReleaseSpinLock(&gQueueLock, irql);
+    return id;
+}
 
-    if (Record == NULL)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
+static VOID CountDropped(_In_ UCHAR Op)
+{
+    if (RansomIsLifecycleOperation(Op))
+        InterlockedIncrement64(&gDroppedLifecycle);
+    else
+        InterlockedIncrement64(&gDroppedIo);
+}
 
-    if (!gQueueInitialized ||
+// Nhận quyền sở hữu Node kể cả khi xếp hàng thất bại.
+static NTSTATUS EnqueueRecord(_In_ ULONGLONG Session, _In_ PCOMM_QUEUE_NODE Node)
+{
+    KIRQL irql;
+    NTSTATUS status = STATUS_SUCCESS;
+    UCHAR op = Node->Record.OperationType;
+    KeAcquireSpinLock(&gQueueLock, &irql);
+    if (!gClient || gClient->Closing || gClient->Id != Session ||
         InterlockedCompareExchange(&gWorkerStopFlag, 0, 0) != 0)
     {
-        return STATUS_DEVICE_NOT_READY;
+        status = STATUS_PORT_DISCONNECTED;
     }
-
-    // Chưa có UserAgent kết nối -> bỏ qua nhanh, không tích lũy hàng đợi vô ích
-    if (InterlockedCompareExchangePointer((PVOID volatile *)&gClientPort, NULL, NULL) == NULL)
+    else if (!RansomIsOperationSupported(gClient->Version, op))
     {
-        return STATUS_PORT_DISCONNECTED;
+        status = STATUS_INVALID_PARAMETER;
     }
-
-    node = (PCOMM_QUEUE_NODE)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        sizeof(COMM_QUEUE_NODE),
-        COMM_POOL_TAG);
-    if (node == NULL)
+    else
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        ULONG limit = COMM_QUEUE_MAX_ITEMS;
+        if (gClient->Version == RANSOM_PROTOCOL_LIFECYCLE && RansomIsFileOperation(op))
+            limit -= LIFECYCLE_RESERVE;
+        if (gQueueCount >= limit)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        else
+        {
+            InsertTailList(&gQueueHead, &Node->Link);
+            gQueueCount++;
+        }
     }
-
-    RtlCopyMemory(&node->Record, Record, sizeof(IRP_RECORD));
-
-    KeAcquireSpinLock(&gQueueLock, &oldIrql);
-
-    if (InterlockedCompareExchange(&gWorkerStopFlag, 0, 0) != 0 ||
-        gQueueCount >= COMM_QUEUE_MAX_ITEMS)
+    KeReleaseSpinLock(&gQueueLock, irql);
+    if (!NT_SUCCESS(status))
     {
-        KeReleaseSpinLock(&gQueueLock, oldIrql);
-        ExFreePoolWithTag(node, COMM_POOL_TAG);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        CountDropped(op);
+        ExFreePoolWithTag(Node, COMM_POOL_TAG);
+        return status;
     }
-
-    InsertTailList(&gQueueHead, &node->Link);
-    gQueueCount++;
-    KeReleaseSpinLock(&gQueueLock, oldIrql);
-
-    // Đánh thức Worker Thread ở PASSIVE_LEVEL để đẩy tin qua FltSendMessage
     KeSetEvent(&gQueueEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS DriverComm_SendRecord(_In_ ULONGLONG Session, _In_ const IRP_RECORD *Record)
+{
+    if (!Session) return STATUS_PORT_DISCONNECTED;
+    if (!Record || !RansomIsFileOperation(Record->OperationType)) return STATUS_INVALID_PARAMETER;
+    PCOMM_QUEUE_NODE node = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*node), COMM_POOL_TAG);
+    if (!node)
+    {
+        CountDropped(Record->OperationType);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(&node->Record, Record, sizeof(*Record));
+    return EnqueueRecord(Session, node);
+}
+
+VOID DriverComm_SendLifecycle(
+    _In_ ULONGLONG Session, _In_ UCHAR Op, _In_ ULONG Pid, _In_ ULONG Gid,
+    _In_ ULONG ParentPid, _In_reads_opt_(ImageChars) const WCHAR *Image,
+    _In_ USHORT ImageChars)
+{
+    if (!Session) return;
+    PCOMM_QUEUE_NODE node = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*node), COMM_POOL_TAG);
+    if (!node)
+    {
+        CountDropped(Op);
+        return;
+    }
+
+    LARGE_INTEGER stamp;
+    KeQuerySystemTimePrecise(&stamp);
+    if (!RansomInitLifecycleRecord(&node->Record, Op, Pid, Gid, ParentPid, stamp))
+    {
+        ExFreePoolWithTag(node, COMM_POOL_TAG);
+        return;
+    }
+    if (Op == OP_PROCESS_CREATE && Image && ImageChars)
+    {
+        USHORT chars = min(ImageChars, MAX_PATH_CHARS - 1);
+        RtlCopyMemory(node->Record.FilePath, Image, chars * sizeof(WCHAR));
+    }
+    (VOID)EnqueueRecord(Session, node);
 }
 
 // System Worker Thread chạy nền ở PASSIVE_LEVEL rút hàng đợi gửi lên User-Mode
@@ -134,23 +201,21 @@ static VOID CommWorkerThread(
     {
         PCOMM_QUEUE_NODE node;
 
-        // Rút sạch các gói hiện có trong hàng đợi trước khi đi ngủ
-        while ((node = DriverComm_PopNode()) != NULL)
+        // Không giữ spinlock khi chờ UserAgent.
+        PCLIENT_SESSION client;
+        while ((node = DriverComm_PopNode(&client)) != NULL)
         {
-            if (InterlockedCompareExchange(&gWorkerStopFlag, 0, 0) == 0 &&
-                gFilterHandle != NULL &&
-                InterlockedCompareExchangePointer((PVOID volatile *)&gClientPort, NULL, NULL) != NULL)
+            if (client)
             {
-                (VOID)FltSendMessage(
-                    gFilterHandle,
-                    &gClientPort,
-                    &node->Record,
-                    sizeof(IRP_RECORD),
-                    NULL,
-                    NULL,
-                    &sendTimeout);
+                if (InterlockedCompareExchange(&gWorkerStopFlag, 0, 0) == 0 && gFilterHandle)
+                {
+                    NTSTATUS sent = FltSendMessage(gFilterHandle, &client->Port,
+                        &node->Record, sizeof(IRP_RECORD), NULL, NULL, &sendTimeout);
+                    // STATUS_TIMEOUT cũng là một lần không giao được bản ghi.
+                    if (sent != STATUS_SUCCESS) CountDropped(node->Record.OperationType);
+                }
+                ExReleaseRundownProtection(&client->Sends);
             }
-
             ExFreePoolWithTag(node, COMM_POOL_TAG);
         }
 
@@ -180,28 +245,46 @@ static NTSTATUS FLTAPI PortConnectNotify(
 
     *ConnectionPortCookie = NULL;
 
-    // Chỉ cho phép 1 kết nối ClientPort hoạt động tại một thời điểm
-    if (InterlockedCompareExchangePointer((PVOID volatile *)&gClientPort, ClientPort, NULL) != NULL)
+    PCLIENT_SESSION client = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*client), COMM_POOL_TAG);
+    if (!client) return STATUS_INSUFFICIENT_RESOURCES;
+    client->Port = ClientPort;
+    client->Version = RANSOM_PROTOCOL_IO;
+    ExInitializeRundownProtection(&client->Sends);
+
+    KIRQL irql;
+    KeAcquireSpinLock(&gQueueLock, &irql);
+    if (gClient || InterlockedCompareExchange(&gWorkerStopFlag, 0, 0))
     {
+        KeReleaseSpinLock(&gQueueLock, irql);
+        ExFreePoolWithTag(client, COMM_POOL_TAG);
         return STATUS_CONNECTION_REFUSED;
     }
-
+    if (++gNextSession == 0) ++gNextSession;
+    client->Id = gNextSession;
+    gClient = client;
+    *ConnectionPortCookie = client;
+    KeReleaseSpinLock(&gQueueLock, irql);
     return STATUS_SUCCESS;
 }
 
-// Callback khi UserAgent đóng port hoặc bị kết thúc
-static VOID FLTAPI PortDisconnectNotify(
-    _In_opt_ PVOID ConnectionCookie)
+static VOID FLTAPI PortDisconnectNotify(_In_opt_ PVOID ConnectionCookie)
 {
-    UNREFERENCED_PARAMETER(ConnectionCookie);
+    PCLIENT_SESSION client = ConnectionCookie;
+    if (!client) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&gQueueLock, &irql);
+    client->Closing = TRUE;
+    KeReleaseSpinLock(&gQueueLock, irql);
 
-    if (gFilterHandle != NULL)
-    {
-        FltCloseClientPort(gFilterHandle, &gClientPort);
-    }
-
-    // Xả sạch các bản ghi cũ còn sót để phiên kết nối sau không nhận dữ liệu lỗi thời
+    // Ngăn worker gửi bản ghi của phiên cũ sang client mới.
+    FltCloseClientPort(gFilterHandle, &client->Port);
+    ExWaitForRundownProtectionRelease(&client->Sends);
     DriverComm_DrainQueue();
+
+    KeAcquireSpinLock(&gQueueLock, &irql);
+    gClient = NULL;
+    KeReleaseSpinLock(&gQueueLock, irql);
+    ExFreePoolWithTag(client, COMM_POOL_TAG);
 }
 
 // Callback nhận lệnh điều khiển (COMMAND_RECORD) từ UserAgent gửi xuống
@@ -215,7 +298,7 @@ static NTSTATUS FLTAPI PortMessageNotify(
 {
     COMMAND_RECORD cmd;
 
-    UNREFERENCED_PARAMETER(PortCookie);
+    PCLIENT_SESSION client = PortCookie;
 
     if (ReturnOutputBufferLength == NULL)
     {
@@ -246,6 +329,37 @@ static NTSTATUS FLTAPI PortMessageNotify(
 
         case CMD_UNBLOCK_GID:
             return ProcessManager_SetBlacklistGID(cmd.TargetGroupId, FALSE);
+
+        case CMD_ENABLE_LIFECYCLE:
+        {
+            if (!client || cmd.TargetGroupId != 0 || InputBufferLength != sizeof(cmd))
+                return STATUS_INVALID_PARAMETER;
+            if (!OutputBuffer || OutputBufferLength < sizeof(ULONG))
+                return STATUS_BUFFER_TOO_SMALL;
+
+            ULONG version = RANSOM_PROTOCOL_LIFECYCLE;
+            __try
+            {
+                ProbeForWrite(OutputBuffer, sizeof(version), 1);
+                RtlCopyMemory(OutputBuffer, &version, sizeof(version));
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return GetExceptionCode();
+            }
+
+            KIRQL irql;
+            KeAcquireSpinLock(&gQueueLock, &irql);
+            if (client != gClient || client->Closing)
+            {
+                KeReleaseSpinLock(&gQueueLock, irql);
+                return STATUS_PORT_DISCONNECTED;
+            }
+            client->Version = version;
+            KeReleaseSpinLock(&gQueueLock, irql);
+            *ReturnOutputBufferLength = sizeof(version);
+            return STATUS_SUCCESS;
+        }
 
         case CMD_QUERY_STATUS:
             if (OutputBuffer != NULL && OutputBufferLength >= sizeof(ULONG))
@@ -431,17 +545,18 @@ NTSTATUS DriverEntry(
         KernelMode,
         (PVOID *)&gWorkerThreadObj,
         NULL);
-    ZwClose(threadHandle);
-    threadHandle = NULL;
-
     if (!NT_SUCCESS(status))
     {
         gWorkerThreadObj = NULL;
         InterlockedExchange(&gWorkerStopFlag, 1);
         KeSetEvent(&gQueueEvent, IO_NO_INCREMENT, FALSE);
+        // Chờ worker qua handle khi chưa giữ được tham chiếu tới thread.
+        (VOID)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
+        ZwClose(threadHandle);
         DriverCleanupResources();
         return status;
     }
+    ZwClose(threadHandle);
 
     // Bước 6: Đăng ký callback theo dõi tạo/thoát tiến trình (cần cờ linker /INTEGRITYCHECK)
     status = PsSetCreateProcessNotifyRoutineEx(ProcessNotifyCallback, FALSE);
