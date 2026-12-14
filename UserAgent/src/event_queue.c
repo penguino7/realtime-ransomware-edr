@@ -1,0 +1,118 @@
+#include "event_queue.h"
+
+struct _EVENT_QUEUE {
+    SRWLOCK Lock;
+    CONDITION_VARIABLE NotEmpty;
+    IRP_RECORD *Records;
+    ULONG Capacity;
+    ULONG Head;
+    ULONG Tail;
+    BOOL Closed;
+    EVENT_QUEUE_STATS Stats;
+};
+
+HRESULT EventQueue_Create(EVENT_QUEUE **OutQueue, ULONG Capacity)
+{
+    if (!OutQueue) return E_POINTER;
+    *OutQueue = NULL;
+    if (!Capacity || Capacity > MAXULONG_PTR / sizeof(IRP_RECORD)) return E_INVALIDARG;
+
+    EVENT_QUEUE *q = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*q));
+    if (!q) return E_OUTOFMEMORY;
+
+    q->Records = HeapAlloc(GetProcessHeap(), 0, sizeof(IRP_RECORD) * Capacity);
+    if (!q->Records) {
+        HeapFree(GetProcessHeap(), 0, q);
+        return E_OUTOFMEMORY;
+    }
+    InitializeSRWLock(&q->Lock);
+    InitializeConditionVariable(&q->NotEmpty);
+    q->Capacity = Capacity;
+    *OutQueue = q;
+    return S_OK;
+}
+
+BOOL EventQueue_Push(EVENT_QUEUE *q, const IRP_RECORD *record)
+{
+    if (!q || !record) return FALSE;
+    AcquireSRWLockExclusive(&q->Lock);
+    if (q->Closed) {
+        ReleaseSRWLockExclusive(&q->Lock);
+        return FALSE;
+    }
+    q->Stats.TotalPushed++;
+    if (q->Stats.CurrentQueued == q->Capacity) {
+        q->Stats.DroppedFull++;
+        ReleaseSRWLockExclusive(&q->Lock);
+        return FALSE;
+    }
+
+    // Listener tái sử dụng vùng nhớ ngay sau callback.
+    q->Records[q->Tail] = *record;
+    q->Tail = (q->Tail + 1) % q->Capacity;
+    q->Stats.CurrentQueued++;
+    ReleaseSRWLockExclusive(&q->Lock);
+    WakeConditionVariable(&q->NotEmpty);
+    return TRUE;
+}
+
+HRESULT EventQueue_PopBatch(EVENT_QUEUE *q, IRP_RECORD *batch, ULONG capacity,
+                            DWORD timeoutMs, ULONG *count)
+{
+    if (!count) return E_POINTER;
+    *count = 0;
+    if (!q || !batch || !capacity) return E_INVALIDARG;
+
+    AcquireSRWLockExclusive(&q->Lock);
+    ULONGLONG start = GetTickCount64();
+    while (!q->Stats.CurrentQueued && !q->Closed) {
+        DWORD wait = timeoutMs;
+        if (timeoutMs != INFINITE) {
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeoutMs) break;
+            wait -= (DWORD)elapsed;
+        }
+        if (!SleepConditionVariableSRW(&q->NotEmpty, &q->Lock, wait, 0)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_TIMEOUT) break;
+            ReleaseSRWLockExclusive(&q->Lock);
+            return HRESULT_FROM_WIN32(error);
+        }
+    }
+
+    // Tối đa hai đoạn liên tục khi vòng đệm quay về đầu.
+    ULONG n = min(capacity, q->Stats.CurrentQueued);
+    ULONG first = min(n, q->Capacity - q->Head);
+    CopyMemory(batch, q->Records + q->Head, first * sizeof(*batch));
+    if (n > first) {
+        CopyMemory(batch + first, q->Records, (n - first) * sizeof(*batch));
+    }
+    q->Head = (q->Head + first == q->Capacity) ? n - first : q->Head + first;
+    q->Stats.CurrentQueued -= n;
+    *count = n;
+    HRESULT hr = (!n && q->Closed) ? S_FALSE : S_OK;
+    ReleaseSRWLockExclusive(&q->Lock);
+    return hr;
+}
+
+void EventQueue_Close(EVENT_QUEUE *q)
+{
+    AcquireSRWLockExclusive(&q->Lock);
+    q->Closed = TRUE;
+    ReleaseSRWLockExclusive(&q->Lock);
+    WakeAllConditionVariable(&q->NotEmpty);
+}
+
+void EventQueue_GetStats(EVENT_QUEUE *q, EVENT_QUEUE_STATS *stats)
+{
+    AcquireSRWLockShared(&q->Lock);
+    *stats = q->Stats;
+    ReleaseSRWLockShared(&q->Lock);
+}
+
+void EventQueue_Destroy(EVENT_QUEUE *q)
+{
+    if (!q) return;
+    HeapFree(GetProcessHeap(), 0, q->Records);
+    HeapFree(GetProcessHeap(), 0, q);
+}

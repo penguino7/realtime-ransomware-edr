@@ -1,49 +1,28 @@
-#ifndef _IRP_LOGGER_H_
-#define _IRP_LOGGER_H_
+#ifndef IRP_LOGGER_H
+#define IRP_LOGGER_H
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-
-#include <windows.h>
-#include "RansomShared.h"
+#include "event_queue.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Dung lượng Ring Buffer trong User-Mode (~34 MB cho 32768 gói IRP_RECORD) */
-#define IRP_LOGGER_RING_CAPACITY 32768
+typedef struct _IRP_LOGGER IRP_LOGGER;
 
-/* Thống kê gọn cho tổng kết cuối phiên */
 typedef struct _IRP_LOGGER_STATS {
-    LONG64 TotalPushed;
     LONG64 RowsWritten;
-    LONG64 DroppedFull;
     LONG64 WriteErrors;
-    LONG CurrentQueued;
-} IRP_LOGGER_STATS, *PIRP_LOGGER_STATS;
+} IRP_LOGGER_STATS;
 
-/* Khởi tạo file CSV (UTF-8), cấp phát Ring Buffer và chạy Writer Thread nền. */
-HRESULT IrpLogger_Start(_In_z_ const WCHAR *CsvFilePath);
+// Hàng đợi do main quản lý, logger chỉ đọc và ghi CSV.
+HRESULT IrpLogger_Start(_In_ EVENT_QUEUE *Queue, _In_z_ const WCHAR *CsvFilePath,
+                        _Out_ IRP_LOGGER **OutLogger);
+BOOL IrpLogger_IsRunning(_In_ const IRP_LOGGER *Logger);
 
-/*
- * Đẩy 1 IRP_RECORD vào Ring Buffer (< 1 us, không chạm I/O đĩa).
- * Có thể gọi trực tiếp từ callback của driver_listener.
- */
-void IrpLogger_Push(_In_ const IRP_RECORD *Record);
-
-/*
- * Dừng Writer Thread, xả sạch toàn bộ các gói còn trong Ring Buffer
- * xuống đĩa, fflush và đóng file CSV an toàn.
- */
-void IrpLogger_Shutdown(void);
-
-/* Lấy bản sao thống kê hiện tại (thread-safe). */
-void IrpLogger_GetStats(_Out_ PIRP_LOGGER_STATS OutStats);
+// Gọi sau EventQueue_Close để chờ ghi hết các bản ghi đã nhận.
+void IrpLogger_Finish(_In_ IRP_LOGGER *Logger, _Out_ IRP_LOGGER_STATS *Stats);
 
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* _IRP_LOGGER_H_ */
+#endif

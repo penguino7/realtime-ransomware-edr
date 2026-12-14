@@ -19,6 +19,7 @@ if (-not (Test-Path $objDir)) { New-Item -ItemType Directory -Path $objDir | Out
 
 $sourceRelPaths = @(
     "src\driver_listener.c",
+    "src\event_queue.c",
     "src\irp_logger.c",
     "src\main.c"
 )
@@ -32,8 +33,6 @@ foreach ($rel in $sourceRelPaths) {
 }
 
 $exeFile = Join-Path $outDir "RansomAgent.exe"
-Remove-Item -Path (Join-Path $objDir "*.obj") -Force -ErrorAction SilentlyContinue
-if (Test-Path $exeFile) { Remove-Item -Path $exeFile -Force }
 
 if ($Configuration -eq "Release") {
     $clFlags = "/O2 /MT"
@@ -58,7 +57,7 @@ chcp 65001 >nul
 call "$vcvars" >nul
 
 echo [1/2] Compiling UserAgent ($Configuration)...
-cl.exe /c /nologo /W3 /WX $clFlags /std:c17 /FC ^
+cl.exe /c /nologo /W3 /WX $clFlags /std:c17 /utf-8 /FC ^
   /I "include" ^
   /I "..\MinifilterDriver" ^
   /Fo"obj/" $clSources
