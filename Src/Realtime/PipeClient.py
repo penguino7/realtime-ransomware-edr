@@ -17,7 +17,9 @@ HEADER = struct.Struct("<4sHHIQ")
 RECORD = struct.Struct("<IIBfqq520s520s")
 MAX_BATCH = 64
 RETRY_ERRORS = {2, 109, 231, 232, 233}  # Pipe chưa mở, bận hoặc vừa ngắt.
-OPERATIONS = {1: "CREATE", 2: "WRITE", 3: "RENAME", 4: "DELETE", 5: "READ"}
+IO_OPERATIONS = {1: "CREATE", 2: "WRITE", 3: "RENAME", 4: "DELETE", 5: "READ"}
+LIFECYCLE_OPERATIONS = {6: "PROCESS_CREATE", 7: "PROCESS_EXIT", 8: "GROUP_EXIT"}
+OPERATIONS = {**IO_OPERATIONS, **LIFECYCLE_OPERATIONS}
 log = logging.getLogger(__name__)
 
 
@@ -104,6 +106,7 @@ class PipeClient:
             raise ValueError("retry_interval phải lớn hơn 0.")
         self.retry_interval = retry_interval
         self._pipe: BinaryIO | None = None
+        self._version: int | None = None
         self._base_time: int | None = None
         self._stats = PipeStats()
         self._stop = Event()
@@ -111,11 +114,20 @@ class PipeClient:
     def get_stats(self) -> PipeStats:
         return replace(self._stats)
 
+    @property
+    def version(self) -> int | None:
+        return self._version
+
+    @property
+    def connection_id(self) -> int:
+        return self._stats.connections
+
     def _disconnect(self) -> None:
         if self._pipe is not None:
             self._pipe.close()
             self._pipe = None
         self._base_time = None
+        self._version = None
 
     def close(self) -> None:
         self._stop.set()
@@ -135,8 +147,9 @@ class PipeClient:
             raise
         self._stats.connections += 1
         self._stats.agent_dropped = dropped
-        log.info("Đã kết nối %s, lần %d, agent_dropped=%d",
-                 PIPE_NAME, self._stats.connections, dropped)
+        _process_name.cache_clear()
+        log.info("Đã kết nối %s V%d, lần %d, agent_dropped=%d",
+                 PIPE_NAME, self._version, self.connection_id, dropped)
 
     def read_exact(self, size: int) -> bytes:
         pipe = self._pipe
@@ -160,21 +173,51 @@ class PipeClient:
 
     def _read_header(self) -> tuple[int, int]:
         magic, version, size, count, dropped = HEADER.unpack(self.read_exact(HEADER.size))
-        if (magic, version, size) != (b"RAGT", 1, RECORD.size) or count > MAX_BATCH:
+        if magic != b"RAGT" or version not in (1, 2) or size != RECORD.size or count > MAX_BATCH:
             raise PipeProtocolError(
                 f"Header không hợp lệ ({magic!r}, v{version}, size={size}, count={count})."
             )
+        if self._version is not None and version != self._version:
+            raise PipeProtocolError(f"Pipe đổi từ V{self._version} sang V{version} giữa phiên.")
+        self._version = version
         return count, dropped
 
     def decode_record(self, data: bytes, offset: int = 0) -> dict | None:
         pid, gid, op, entropy, length, ts, old, new = RECORD.unpack_from(data, offset)
-        path = _decode_path(old)
-        if not gid or op not in OPERATIONS or not path.strip():
+        operation = OPERATIONS.get(op)
+        if not gid or ts < 0 or operation is None:
             return None
-        if length < 0 or ts < 0 or not math.isfinite(entropy):
+        if (pid == 0) != (operation == "GROUP_EXIT"):
             return None
+        if op in IO_OPERATIONS:
+            path = _decode_path(old)
+            if not path.strip() or length < 0 or not math.isfinite(entropy):
+                return None
+            fields = {
+                "process_name": _process_name(pid, int(time.monotonic())),
+                "entropy": round(entropy, 6),
+                "data_length": length,
+                "file_path": path,
+                "new_file_path": _decode_path(new),
+            }
+        else:
+            if self._version == 1 or new[:2] != b"\0\0":
+                return None
+            if operation == "PROCESS_CREATE":
+                if not 0 <= length <= 0xFFFFFFFF or old[-2:] != b"\0\0":
+                    return None
+                image = _decode_path(old)
+                fields = {
+                    "parent_pid": length,
+                    "image_path": image,
+                    "process_name": ntpath.basename(image) or "unknown",
+                }
+            else:
+                if length != 0 or old[:2] != b"\0\0":
+                    return None
+                fields = {}
 
-        # Trừ hai số nguyên trước khi đổi sang giây như IrpLogger.
+        # Dùng cùng mốc thời gian cho I/O và vòng đời trong một kết nối.
         if self._base_time is None:
             self._base_time = ts
         return {
@@ -182,12 +225,8 @@ class PipeClient:
             "timestamp_sec": round((ts - self._base_time) / 10_000_000, 6),
             "pid": pid,
             "gid": gid,
-            "process_name": _process_name(pid, int(time.monotonic())),
-            "operation": OPERATIONS[op],
-            "entropy": round(entropy, 6),
-            "data_length": length,
-            "file_path": path,
-            "new_file_path": _decode_path(new),
+            "operation": operation,
+            **fields,
         }
 
     def read_batch(self) -> list[dict]:
@@ -252,8 +291,8 @@ if __name__ == "__main__":
             now = time.monotonic()
             if now >= next_report:
                 stats = client.get_stats()
-                log.info("GID=%d | %s | %s | received=%d | invalid=%d | agent_dropped=%d",
-                         event["gid"], event["process_name"], event["operation"],
+                log.info("GID=%d | PID=%d | %s | %s | received=%d | invalid=%d | agent_dropped=%d",
+                         event["gid"], event["pid"], event.get("process_name", "-"), event["operation"],
                          stats.received, stats.invalid, stats.agent_dropped)
                 next_report = now + 1
     except KeyboardInterrupt:
