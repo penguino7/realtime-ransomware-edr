@@ -15,7 +15,7 @@ extern "C" {
 #pragma pack(push, 1)
 typedef struct _PIPE_FRAME_HEADER {
     char Magic[4];          // RAGT
-    USHORT Version;         // 1
+    USHORT Version;         // Theo phiên bản đã xác nhận với driver.
     USHORT RecordBytes;     // IRP_RECORD, 1069 byte
     ULONG Count;
     ULONGLONG Dropped;      // Tổng số bỏ từ khi agent chạy.

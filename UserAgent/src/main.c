@@ -138,7 +138,7 @@ static void PrintUsage(void)
            "RansomAgent.exe --out ten_file.csv\n"
            "  CSV mac dinh: Data\\Raw\\irp_YYYYMMDD_HHMMSS.csv\n"
            "RansomAgent.exe --monitor\n"
-           "  Truyen su kien qua Named Pipe, khong ghi CSV.\n");
+           "  Truyen I/O va vong doi PID/GID qua Named Pipe V2, can driver V2.\n");
 }
 
 static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
@@ -165,7 +165,17 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
         goto cleanup;
     }
 
-    hr = EventQueue_Create(&queue, EVENT_QUEUE_CAPACITY);
+    USHORT version = RANSOM_PROTOCOL_IO;
+    if (!csvPath) {
+        hr = DriverListener_EnableLifecycle(&version);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[ERROR] --monitor can driver V2. CMD_ENABLE_LIFECYCLE that bai "
+                            "(hr=0x%08lX). Kiem tra phien ban driver dang nap.\n", (ULONG)hr);
+            goto cleanup;
+        }
+    }
+
+    hr = EventQueue_Create(&queue, EVENT_QUEUE_CAPACITY, version);
     if (FAILED(hr)) {
         fprintf(stderr, "[ERROR] Khoi tao hang doi that bai (hr=0x%08lX).\n", (ULONG)hr);
         goto cleanup;
@@ -185,7 +195,7 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
         goto cleanup;
     }
 
-    wprintf(L"[+] Ket noi thanh cong %ls (Driver status = %lu)\n", RANSOM_PORT_NAME, status);
+    wprintf(L"[+] Ket noi thanh cong %ls (Driver status = %lu, V%hu)\n", RANSOM_PORT_NAME, status, version);
     if (logger) wprintf(L"[+] Dang ghi log vao: %ls\n", csvPath);
     wprintf(L"[*] Nhan Ctrl+C de dung...\n");
     while (DriverListener_IsRunning() &&
@@ -195,7 +205,15 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
         if (wait == WAIT_OBJECT_0) result = 0;
         break;
     }
-    if (result != 0) fprintf(stderr, "[ERROR] Agent dung dot ngot.\n");
+    if (result != 0) {
+        DRIVER_LISTENER_STATS listener;
+        DriverListener_GetStats(&listener);
+        if (!listener.Running)
+            fprintf(stderr, "[ERROR] Listener da dung (hr=0x%08lX, errors=%lld).\n",
+                    (ULONG)listener.LastError, listener.MessageErrors);
+        else
+            fprintf(stderr, "[ERROR] Agent dung dot ngot.\n");
+    }
 
 cleanup:
     // Dừng listener trước khi đóng hàng đợi.
@@ -207,7 +225,8 @@ cleanup:
         IrpLogger_Finish(logger, &logStats);
         EventQueue_GetStats(queue, &queueStats);
         wprintf(L"[DONE] RowsWritten=%lld | TotalPushed=%lld | Dropped=%lld | WriteErrors=%lld\n",
-                logStats.RowsWritten, queueStats.TotalPushed, queueStats.DroppedFull, logStats.WriteErrors);
+                logStats.RowsWritten, queueStats.TotalPushed,
+                queueStats.DroppedFull + queueStats.DroppedInvalid, logStats.WriteErrors);
         if (logStats.WriteErrors || queueStats.CurrentQueued) result = 1;
     }
     if (server) {
@@ -215,11 +234,14 @@ cleanup:
         EVENT_QUEUE_STATS stats;
         hr = PipeServer_Finish(server, &pipe);
         EventQueue_GetStats(queue, &stats);
-        LONG64 dropped = stats.DroppedFull + pipe.Skipped + pipe.Failed + stats.CurrentQueued;
+        LONG64 dropped = stats.DroppedFull + stats.DroppedInvalid +
+                         pipe.Skipped + pipe.Failed + stats.CurrentQueued;
         wprintf(L"[DONE] TotalPushed=%lld | Sent=%lld | Dropped=%lld | Connections=%lu | Timeouts=%lu\n"
-                L"       QueueFull=%lld | Skipped=%lld | Failed=%lld | Pending=%lu\n",
+                L"       QueueFull=%lld (GroupExit=%lld) | Invalid=%lld\n"
+                L"       Skipped=%lld | Failed=%lld | Pending=%lu\n",
                 stats.TotalPushed, pipe.Sent, dropped, pipe.Connections, pipe.Timeouts,
-                stats.DroppedFull, pipe.Skipped, pipe.Failed, stats.CurrentQueued);
+                stats.DroppedFull, stats.DroppedGroupExit, stats.DroppedInvalid,
+                pipe.Skipped, pipe.Failed, stats.CurrentQueued);
         if (FAILED(hr)) {
             fprintf(stderr, "[ERROR] Named Pipe (hr=0x%08lX).\n", (ULONG)hr);
             result = 1;

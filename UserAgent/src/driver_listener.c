@@ -86,40 +86,27 @@ static DWORD WINAPI ListenerThreadProc(_In_ LPVOID Param)
         ov.hEvent = hOvEvent;
 
         HRESULT hr = FilterGetMessage(hPort, &msg->Header, (DWORD)sizeof(DRIVER_MESSAGE), &ov);
-        if (hr == S_OK) {
-            DispatchIrpRecord(msg);
-            continue;
-        }
-
-        if (hr != HRESULT_FROM_WIN32(ERROR_IO_PENDING)) {
-            /* Cổng bị đóng từ phía Kernel (vd: fltmc unload) hoặc lỗi nghiêm trọng */
-            g_lastError = hr;
-            if (hr != HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)) {
-                InterlockedIncrement64(&g_messageErrors);
+        if (hr == HRESULT_FROM_WIN32(ERROR_IO_PENDING)) {
+            HANDLE waitHandles[2] = { g_hStopEvent, hOvEvent };
+            DWORD wait = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+            if (wait != WAIT_OBJECT_0 + 1) {
+                if (wait != WAIT_OBJECT_0) {
+                    g_lastError = HRESULT_FROM_WIN32(GetLastError());
+                    InterlockedIncrement64(&g_messageErrors);
+                }
+                // Chờ hủy xong trước khi giải phóng bộ đệm.
+                CancelIoEx(hPort, &ov);
+                DWORD ignored;
+                (void)GetOverlappedResult(hPort, &ov, &ignored, TRUE);
+                break;
             }
-            break;
-        }
-
-        HANDLE waitHandles[2] = { g_hStopEvent, hOvEvent };
-        DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-
-        if (waitResult == WAIT_OBJECT_0) {
-            /* Người dùng yêu cầu dừng -> hủy I/O đang treo và đợi Kernel trả xong OVERLAPPED */
-            CancelIoEx(hPort, &ov);
-            DWORD bytesCancelled = 0;
-            (void)GetOverlappedResult(hPort, &ov, &bytesCancelled, TRUE);
-            break;
-        }
-
-        if (waitResult != WAIT_OBJECT_0 + 1) {
-            g_lastError = HRESULT_FROM_WIN32(GetLastError());
+        } else if (hr != S_OK) {
+            g_lastError = hr;
             InterlockedIncrement64(&g_messageErrors);
-            CancelIoEx(hPort, &ov);
-            DWORD bytesErr = 0;
-            (void)GetOverlappedResult(hPort, &ov, &bytesErr, TRUE);
             break;
         }
 
+        // Kiểm tra cả trường hợp nhận xong ngay lập tức.
         DWORD bytesTransferred = 0;
         if (!GetOverlappedResult(hPort, &ov, &bytesTransferred, FALSE)) {
             DWORD winErr = GetLastError();
@@ -130,11 +117,12 @@ static DWORD WINAPI ListenerThreadProc(_In_ LPVOID Param)
             break;
         }
 
-        if (bytesTransferred >= (DWORD)sizeof(DRIVER_MESSAGE)) {
-            DispatchIrpRecord(msg);
-        } else {
+        if (bytesTransferred != sizeof(*msg)) {
+            g_lastError = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             InterlockedIncrement64(&g_messageErrors);
+            break;
         }
+        DispatchIrpRecord(msg);
     }
 
     HeapFree(GetProcessHeap(), 0, msg);
@@ -317,6 +305,22 @@ HRESULT DriverListener_SendCommand(
 
     LeaveCriticalSection(&g_stateLock);
     return hr;
+}
+
+HRESULT DriverListener_EnableLifecycle(USHORT *version)
+{
+    if (!version) return E_POINTER;
+    *version = 0;
+    COMMAND_RECORD cmd = { CMD_ENABLE_LIFECYCLE, 0 };
+    ULONG reply = 0;
+    DWORD bytes = 0;
+    HRESULT hr = DriverListener_SendCommand(&cmd, &reply, sizeof(reply), &bytes);
+    if (FAILED(hr)) return hr;
+    if (hr != S_OK || bytes != sizeof(reply) || reply != RANSOM_PROTOCOL_LIFECYCLE)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+    *version = (USHORT)reply;
+    return S_OK;
 }
 
 HRESULT DriverListener_QueryStatus(_Out_ DWORD *OutDriverStatus)

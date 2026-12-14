@@ -4,17 +4,21 @@ struct _EVENT_QUEUE {
     SRWLOCK Lock;
     CONDITION_VARIABLE NotEmpty;
     IRP_RECORD *Records;
+    USHORT Version;
     ULONG Capacity;
+    ULONG IoLimit;
+    ULONG ProcessLimit;
     ULONG Head;
     ULONG Tail;
     BOOL Closed;
     EVENT_QUEUE_STATS Stats;
 };
 
-HRESULT EventQueue_Create(EVENT_QUEUE **OutQueue, ULONG Capacity)
+HRESULT EventQueue_Create(EVENT_QUEUE **OutQueue, ULONG Capacity, USHORT Version)
 {
     if (!OutQueue) return E_POINTER;
     *OutQueue = NULL;
+    if (Version != RANSOM_PROTOCOL_IO && Version != RANSOM_PROTOCOL_LIFECYCLE) return E_INVALIDARG;
     if (!Capacity || Capacity > MAXULONG_PTR / sizeof(IRP_RECORD)) return E_INVALIDARG;
 
     EVENT_QUEUE *q = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*q));
@@ -27,9 +31,19 @@ HRESULT EventQueue_Create(EVENT_QUEUE **OutQueue, ULONG Capacity)
     }
     InitializeSRWLock(&q->Lock);
     InitializeConditionVariable(&q->NotEmpty);
+    q->Version = Version;
     q->Capacity = Capacity;
+    // V2 dành 1/64 hàng đợi cho vòng đời, trong đó 1/4 dành riêng cho GROUP_EXIT.
+    ULONG reserve = Version == RANSOM_PROTOCOL_LIFECYCLE ? Capacity / 64 : 0;
+    q->IoLimit = Capacity - reserve;
+    q->ProcessLimit = Capacity - reserve / 4;
     *OutQueue = q;
     return S_OK;
+}
+
+USHORT EventQueue_Version(const EVENT_QUEUE *q)
+{
+    return q->Version;
 }
 
 BOOL EventQueue_Push(EVENT_QUEUE *q, const IRP_RECORD *record)
@@ -41,8 +55,21 @@ BOOL EventQueue_Push(EVENT_QUEUE *q, const IRP_RECORD *record)
         return FALSE;
     }
     q->Stats.TotalPushed++;
-    if (q->Stats.CurrentQueued == q->Capacity) {
+    UCHAR op = record->OperationType;
+    if (!RansomIsOperationSupported(q->Version, op) ||
+        (RansomIsLifecycleOperation(op) && !RansomIsValidLifecycleRecord(record))) {
+        q->Stats.DroppedInvalid++;
+        ReleaseSRWLockExclusive(&q->Lock);
+        return FALSE;
+    }
+
+    // Giữ nguyên FIFO để GROUP_EXIT luôn đứng sau I/O của nhóm.
+    ULONG limit = q->Capacity;
+    if (RansomIsFileOperation(op)) limit = q->IoLimit;
+    else if (op != OP_GROUP_EXIT) limit = q->ProcessLimit;
+    if (q->Stats.CurrentQueued >= limit) {
         q->Stats.DroppedFull++;
+        if (op == OP_GROUP_EXIT) q->Stats.DroppedGroupExit++;
         ReleaseSRWLockExclusive(&q->Lock);
         return FALSE;
     }

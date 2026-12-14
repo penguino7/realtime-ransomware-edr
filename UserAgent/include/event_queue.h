@@ -17,12 +17,15 @@ extern "C" {
 typedef struct _EVENT_QUEUE EVENT_QUEUE;
 
 typedef struct _EVENT_QUEUE_STATS {
-    LONG64 TotalPushed;  // Gồm cả sự kiện bị bỏ khi đầy.
+    LONG64 TotalPushed;  // Gồm cả bản ghi bị từ chối.
+    LONG64 DroppedInvalid;
     LONG64 DroppedFull;
+    LONG64 DroppedGroupExit;  // Đã tính trong DroppedFull.
     ULONG CurrentQueued;
 } EVENT_QUEUE_STATS;
 
-HRESULT EventQueue_Create(_Out_ EVENT_QUEUE **OutQueue, _In_ ULONG Capacity);
+HRESULT EventQueue_Create(_Out_ EVENT_QUEUE **OutQueue, _In_ ULONG Capacity, _In_ USHORT Version);
+USHORT EventQueue_Version(_In_ const EVENT_QUEUE *Queue);
 BOOL EventQueue_Push(_In_ EVENT_QUEUE *Queue, _In_ const IRP_RECORD *Record);
 
 // S_OK với Count = 0 khi hết thời gian chờ. S_FALSE khi đã đóng và đọc hết.

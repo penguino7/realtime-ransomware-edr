@@ -52,7 +52,8 @@ extern "C"
         _In_ DWORD OutBufferSize,
         _Out_opt_ DWORD *BytesReturned);
 
-    /* Các hàm tiện ích gửi 3 lệnh chuẩn trong RansomShared.h */
+    // Chỉ gọi trước khi khởi chạy listener ở chế độ monitor.
+    HRESULT DriverListener_EnableLifecycle(_Out_ USHORT *Version);
     HRESULT DriverListener_QueryStatus(_Out_ DWORD *OutDriverStatus);
     HRESULT DriverListener_BlockGid(_In_ ULONG GroupId);
     HRESULT DriverListener_UnblockGid(_In_ ULONG GroupId);

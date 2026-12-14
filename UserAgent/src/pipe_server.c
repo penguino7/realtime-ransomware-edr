@@ -89,7 +89,8 @@ static DWORD WriteFrame(PIPE_SERVER *s, ULONG count)
     EVENT_QUEUE_STATS queueStats;
     EventQueue_GetStats(s->Queue, &queueStats);
     s->Frame.Header.Count = count;
-    s->Frame.Header.Dropped = queueStats.DroppedFull + s->Stats.Skipped + s->Stats.Failed;
+    s->Frame.Header.Dropped = queueStats.DroppedFull + queueStats.DroppedInvalid +
+                              s->Stats.Skipped + s->Stats.Failed;
 
     DWORD length = (DWORD)(sizeof(PIPE_FRAME_HEADER) + count * sizeof(IRP_RECORD));
     DWORD written = 0;
@@ -173,7 +174,9 @@ HRESULT PipeServer_Start(EVENT_QUEUE *queue, PIPE_SERVER **outServer)
     PIPE_SERVER *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s) return E_OUTOFMEMORY;
     s->Queue = queue;
-    PIPE_FRAME_HEADER header = { {'R', 'A', 'G', 'T'}, 1, sizeof(IRP_RECORD), 0, 0 };
+    PIPE_FRAME_HEADER header = {
+        {'R', 'A', 'G', 'T'}, EventQueue_Version(queue), sizeof(IRP_RECORD), 0, 0
+    };
     s->Frame.Header = header;
     s->Pipe = CreateLocalPipe();
     if (s->Pipe == INVALID_HANDLE_VALUE) goto fail;
