@@ -1,5 +1,6 @@
-import os
-from typing import Any, Dict, List, Optional, Set, Tuple
+import ntpath
+from collections import Counter
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 try:
     from ..Core.Config import Config
@@ -47,7 +48,14 @@ def _parse_timestamp_sec(ev: Dict[str, Any]) -> float:
     return 0.0
 
 
-# Bộ đệm trạng thái riêng cho mỗi GroupId (GID)
+# Lần đổi tên gần nhất tới mỗi đích.
+class _Rename(NamedTuple):
+    source_ext: str
+    target_ext: str
+    appended: bool
+    after_write: bool
+
+
 class _GroupBuffer:
     def __init__(self, gid: int, process_name: str) -> None:
         self.gid: int = gid
@@ -61,54 +69,60 @@ class _GroupBuffer:
         # Đếm file thay đổi riêng với đường dẫn sinh tick.
         self.modified_file_count = 0
         self._modified_paths: Set[str] = set()
-        self._read_paths: Set[str] = set()
-        self._pending_temp: Set[str] = set()
-        self.confirmed_temp_paths: Set[str] = set()
 
-        # Trạng thái Entropy gốc & lúc ghi (cộng dồn toàn vòng đời GID)
+        # Lịch sử theo đường dẫn, không chuyển theo RENAME.
+        self.read_paths: Set[str] = set()
+        self.write_counts: Counter[str] = Counter()
+        self.deleted_paths: Set[str] = set()
+        self.renames: Dict[str, _Rename] = {}
+        self.read_before_write = 0
+        self.modified_parts: Dict[str, Tuple[str, str]] = {}
+
+        # None là thiếu baseline, khác với ΔH bằng 0.
         self.baseline_map: Dict[str, float] = {}
         self.baseline_by_dir_stem: Dict[Tuple[str, str], float] = {}
-        self.file_write_entropy: Dict[str, Tuple[float, float]] = {}
+        self.file_write_entropy: Dict[str, Tuple[float, Optional[float]]] = {}
         self.large_write_seen: Set[str] = set()
 
-        # Bộ đếm cộng dồn cho Long Window (không cần giữ toàn bộ events từ đầu)
         self.long_start_time: Optional[float] = None
-        self.long_end_time: float = 0.0
-        self.long_write_ops: int = 0
-        self.long_read_ops: int = 0
-        self.long_write_bytes: int = 0
-        self.long_rename_count: int = 0
-        self.long_delete_count: int = 0
-        self.long_written_files: Set[str] = set()
-
-    def _reset_temp_save(self, path: str) -> None:
-        self._read_paths.discard(path)
-        self._pending_temp.discard(path)
-        self._pending_temp.discard(path + ".tmp")
+        self.long_end_time = 0.0
 
     def track_change(self, op: str, source: str, target: str) -> None:
-        # Một chuỗi WRITE, RENAME, DELETE chỉ tính một lần.
-        if op in {"WRITE", "RENAME", "DELETE"}:
-            if source not in self._modified_paths:
-                self.modified_file_count += 1
-            if source != target:
-                self._modified_paths.discard(source)
-            self._modified_paths.add(target)
-
-        # Chỉ xác nhận sau READ x, WRITE x.tmp, RENAME x.tmp -> x.
-        self.confirmed_temp_paths.discard(target)
         if op == "READ":
-            self._read_paths.add(target)
-        elif op == "WRITE" and target.endswith(".tmp") and target[:-4] in self._read_paths:
-            self._pending_temp.add(target)
-        elif op == "RENAME" and source != target:
-            self.confirmed_temp_paths.discard(source)
-            if source in self._pending_temp and source == target + ".tmp":
-                self.confirmed_temp_paths.add(source)
-            self._reset_temp_save(source)
-            self._reset_temp_save(target)
+            self.read_paths.add(target)
+            return
+        if op == "CREATE":
+            return
+
+        # Metadata gộp chuỗi thay đổi của cùng một file.
+        if source not in self._modified_paths:
+            self.modified_file_count += 1
+        if source != target:
+            self._modified_paths.discard(source)
+        self._modified_paths.add(target)
+
+        # Chỉ tách thư mục và tên một lần cho mỗi đường dẫn thay đổi.
+        if op == "RENAME" and source == target:
+            return
+        if target not in self.modified_parts:
+            self.modified_parts[target] = ntpath.split(target)
+
+        if op == "WRITE":
+            if target not in self.write_counts and target in self.read_paths:
+                self.read_before_write += 1
+            self.write_counts[target] += 1
         elif op == "DELETE":
-            self._reset_temp_save(target)
+            self.deleted_paths.add(target)
+        elif op == "RENAME":
+            old = ntpath.basename(source)
+            new = self.modified_parts[target][1]
+            self.renames[target] = _Rename(
+                source_ext=ntpath.splitext(old)[1],
+                target_ext=ntpath.splitext(new)[1],
+                appended=bool(old and new.startswith(old + ".") and len(new) > len(old) + 1),
+                after_write=source in self.write_counts,
+            )
+            self.rename_entropy(source, target)
 
     def rename_entropy(self, source: str, target: str) -> None:
         # Giữ baseline gốc, thay trạng thái ghi của đích bằng của nguồn.
@@ -129,8 +143,8 @@ class _GroupBuffer:
         if path in self.baseline_map:
             return
         self.baseline_map[path] = entropy
-        parent = os.path.dirname(path)
-        stem, _ = os.path.splitext(os.path.basename(path))
+        parent = ntpath.dirname(path)
+        stem, _ = ntpath.splitext(ntpath.basename(path))
         if stem:
             key = (parent, stem)
             if key not in self.baseline_by_dir_stem:
@@ -140,8 +154,7 @@ class _GroupBuffer:
         if path in self.baseline_map:
             return self.baseline_map[path]
 
-        # 1. Thử cắt dần từng đuôi nối thêm từ phải sang trái trong baseline_map
-        #    (khớp cả đuôi đơn a.docx.locked lẫn đuôi đa chấm Phobos/Thanos như a.sqlite.id[...].[email].eight)
+        # Bỏ dần hậu tố từ phải sang trái.
         slash_idx = path.rfind("\\")
         cur = path
         while True:
@@ -153,9 +166,8 @@ class _GroupBuffer:
             if val is not None:
                 return val
 
-        # 2. Nếu đuôi gốc đã bị thay thế hoàn toàn (a.docx -> a.locked hoặc a.id[...].[email].eight),
-        #    tra theo (parent, stem) từ dài xuống ngắn trong baseline_by_dir_stem
-        parent = os.path.dirname(path)
+        # Tìm theo thư mục và tên gốc.
+        parent = ntpath.dirname(path)
         cur_name = path[slash_idx + 1 :]
         while True:
             dot_idx = cur_name.rfind(".")
@@ -168,64 +180,50 @@ class _GroupBuffer:
 
         return None
 
-    def _slice_recent_window(self, file_limit: int) -> Dict[str, Any]:
-        target_list = self.distinct_files_order[-file_limit:]
-        target_set = set(target_list)
-
-        first_idx = None
-        for i, ev in enumerate(self.recent_events):
-            if ev["target_path"] in target_set:
-                first_idx = i
-                break
-
-        if first_idx is None:
-            events: List[Dict[str, Any]] = []
-        else:
-            events = [
-                ev for ev in self.recent_events[first_idx:]
-                if ev["target_path"] in target_set
-            ]
-
-        entropy_pairs = [
-            self.file_write_entropy[p]
-            for p in target_set
-            if p in self.file_write_entropy
-        ]
+    def _path_stats(self, paths: Set[str]) -> Dict[str, Any]:
+        written = paths & self.write_counts.keys()
+        renamed = paths & self.renames.keys()
+        deleted = paths & self.deleted_paths
+        modified = paths & self.modified_parts.keys()
         return {
-            "events": events,
-            "distinct_files": target_set,
-            "confirmed_temp_paths": self.confirmed_temp_paths & target_set,
-            "entropy_pairs": entropy_pairs,
+            "written_files_count": len(written),
+            "repeat_write_count": sum(self.write_counts[p] > 1 for p in written),
+            "read_files_count": len(paths & self.read_paths),
+            "deleted_files_count": len(deleted),
+            "renames": [self.renames[p] for p in renamed],
+            "modified_parts": [self.modified_parts[p] for p in modified],
         }
 
+    def _slice_recent_window(self, file_limit: int, *, short: bool = False) -> Dict[str, Any]:
+        paths = set(self.distinct_files_order[-file_limit:])
+        window = {
+            "events": [ev for ev in self.recent_events if ev["target_path"] in paths],
+            "distinct_files": paths,
+            "entropy_pairs": [
+                self.file_write_entropy[p] for p in paths if p in self.file_write_entropy
+            ],
+        }
+        if short:
+            window.update(self._path_stats(paths))
+        return window
+
     def trim_recent_events(self, medium_size: int) -> None:
-        if len(self.distinct_files_order) <= medium_size:
-            return
-        active_med = set(self.distinct_files_order[-medium_size:])
-        first_idx = None
-        for i, ev in enumerate(self.recent_events):
-            if ev["target_path"] in active_med:
-                first_idx = i
-                break
-        if first_idx is None:
-            self.recent_events.clear()
-        elif first_idx > 0:
-            self.recent_events = self.recent_events[first_idx:]
+        if len(self.distinct_files_order) > medium_size:
+            active = set(self.distinct_files_order[-medium_size:])
+            self.recent_events = [
+                ev for ev in self.recent_events if ev["target_path"] in active
+            ]
 
     def build_long_window(self) -> Dict[str, Any]:
+        paths = self.distinct_files_seen.copy()
         return {
             "start_time": self.long_start_time if self.long_start_time is not None else 0.0,
             "end_time": self.long_end_time,
-            "distinct_files": self.distinct_files_seen.copy(),
-            "confirmed_temp_paths": self.confirmed_temp_paths.copy(),
+            "distinct_files": paths,
             "modified_file_count": self.modified_file_count,
-            "write_ops": self.long_write_ops,
-            "read_ops": self.long_read_ops,
-            "write_bytes": self.long_write_bytes,
-            "rename_count": self.long_rename_count,
-            "delete_count": self.long_delete_count,
-            "written_files_count": len(self.long_written_files),
+            "read_before_write_count": self.read_before_write,
             "entropy_pairs": list(self.file_write_entropy.values()),
+            **self._path_stats(paths),
         }
 
 
@@ -253,7 +251,7 @@ class WindowManager:
     def reset(self) -> None:
         self._buffers.clear()
 
-    # Nạp 1 dòng IRP (dict từ CSV hoặc listener) và trả về (short_w, med_w, long_w, tick_idx, proc_name) khi chạm Tick
+    # Phát ba cửa sổ khi đủ một tick.
     def add_event(
         self, event: Dict[str, Any]
     ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], int, str]]:
@@ -283,7 +281,7 @@ class WindowManager:
         if not old_path or not target_path:
             return None
 
-        # Bước 1: Bỏ qua CREATE/READ vào thư mục hệ điều hành chỉ-đọc (không tính vào thời gian/Tick)
+        # Lọc thao tác mở và đọc trong thư mục hệ thống.
         if op in ("CREATE", "READ") and _is_readonly_os_path(target_path):
             return None
 
@@ -296,9 +294,7 @@ class WindowManager:
         elif proc_raw and buf.process_name == "unknown":
             buf.process_name = proc_raw
 
-        # File bị ghi toàn byte 0 (wipe 0x00) rồi DELETE:
-        # gỡ giá trị 0.0 khỏi file_write_entropy để không kéo tụt mean_entropy/entropy_diff,
-        # và làm bước này trước khi lọc DELETE ở $Recycle.Bin (tránh rác từ SHEmptyRecycleBin)
+        # Gỡ mẫu entropy 0 trước khi lọc thùng rác.
         if op == "DELETE":
             prev_we = buf.file_write_entropy.get(target_path)
             if prev_we is not None and prev_we[0] == 0.0:
@@ -311,43 +307,25 @@ class WindowManager:
         size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
         entropy = float(event.get("entropy") if event.get("entropy") not in (None, "") else -1.0)
 
-        # Bước 2: Theo dõi file thay đổi và chuyển entropy khi đổi tên.
         buf.track_change(op, old_path, target_path)
-        if op == "RENAME" and old_path != target_path:
-            buf.rename_entropy(old_path, target_path)
-
-        # Bước 3: First-Read-Wins cập nhật baseline từ OP_READ (ByteOffset == 0 -> entropy >= 0)
         if op == "READ" and entropy >= 0.0:
             buf.record_baseline(target_path, entropy)
 
-        # Bước 4: Cập nhật Write-Entropy & Delta H từ OP_WRITE (chặn footer < 256B và khối 0x00 ghi đè chunk đã có dữ liệu > 0)
+        # Giữ mẫu lớn khi gặp phần ghi nhỏ hoặc toàn byte 0.
         if op == "WRITE" and entropy >= 0.0:
             is_large = size_bytes >= 256
             prev_we = buf.file_write_entropy.get(target_path)
-            if entropy == 0.0 and prev_we is not None and prev_we[0] > 0.0:
-                pass
-            elif is_large or target_path not in buf.large_write_seen:
+            keep_previous = entropy == 0.0 and prev_we is not None and prev_we[0] > 0.0
+            if not keep_previous and (is_large or target_path not in buf.large_write_seen):
                 base_h = buf.lookup_baseline(target_path)
-                diff = round(entropy - base_h, 6) if base_h is not None else 0.0
+                diff = round(entropy - base_h, 6) if base_h is not None else None
                 buf.file_write_entropy[target_path] = (entropy, diff)
                 if is_large:
                     buf.large_write_seen.add(target_path)
 
-        # Bước 5: Cập nhật bộ đếm cộng dồn Long Window & bộ đệm sự kiện gần đây
         if buf.long_start_time is None:
             buf.long_start_time = ts
         buf.long_end_time = ts
-
-        if op == "WRITE":
-            buf.long_write_ops += 1
-            buf.long_write_bytes += size_bytes
-            buf.long_written_files.add(target_path)
-        elif op == "READ":
-            buf.long_read_ops += 1
-        elif op == "RENAME":
-            buf.long_rename_count += 1
-        elif op == "DELETE":
-            buf.long_delete_count += 1
 
         if target_path not in buf.distinct_files_seen:
             buf.distinct_files_seen.add(target_path)
@@ -359,11 +337,11 @@ class WindowManager:
             "target_path": target_path,
             "size_bytes": size_bytes,
         })
-        buf.trim_recent_events(self.medium_window_size)
 
         if len(buf.distinct_files_seen) >= (buf.ticks_emitted + 1) * self.n_base:
             buf.ticks_emitted += 1
-            short_w = buf._slice_recent_window(self.short_window_size)
+            buf.trim_recent_events(max(self.short_window_size, self.medium_window_size))
+            short_w = buf._slice_recent_window(self.short_window_size, short=True)
             med_w = buf._slice_recent_window(self.medium_window_size)
             long_w = buf.build_long_window()
             return short_w, med_w, long_w, buf.ticks_emitted, buf.process_name

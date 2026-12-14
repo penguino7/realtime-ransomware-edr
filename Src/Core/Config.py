@@ -103,9 +103,9 @@ class Config:
     EDR_TICKS: tuple[int, ...] = (1, 3, 5, 10)
     EDS_ALPHA: float = 0.8
 
-    # 7. Đặc trưng ML (33)
+    # 7. Đặc trưng V5 theo thứ tự trong Documents/Features.md
     FEATURE_NAMES: List[str] = [
-        # Short Window (16)
+        # Short
         "short_duration_sec",
         "short_write_ops_per_sec",
         "short_read_ops_per_sec",
@@ -114,15 +114,14 @@ class Config:
         "short_write_bytes_per_file",
         "short_read_to_write_ratio",
         "short_mean_entropy",
-        "short_max_entropy_diff",
-        "short_entropy_diff",
+        "short_valid_max_dh",
+        "short_valid_dh",
         "short_high_entropy_ratio",
         "short_rename_count",
         "short_delete_count",
         "short_ext_diversity",
-        "short_new_ext_files_ratio",
         "short_inplace_rewrite_ratio",
-        # Medium Window (9)
+        # Medium
         "med_duration_sec",
         "med_write_ops_per_sec",
         "med_read_to_write_ratio",
@@ -131,14 +130,30 @@ class Config:
         "med_rename_count",
         "med_delete_count",
         "med_ext_diversity",
-        "med_entropy_diff",
-        # Long Window (8)
+        "med_valid_dh",
+        # Long
         "long_duration_sec",
         "long_mean_entropy",
-        "long_entropy_diff",
+        "long_valid_dh",
         "long_high_entropy_ratio",
-        "long_rename_ratio",
-        "long_delete_ratio",
-        "long_new_ext_files_ratio",
+        "long_unique_rename",
+        "long_unique_delete",
         "long_inplace_rewrite_ratio",
+        # Đổi tên và độ phủ entropy
+        "short_appended_suffix_ratio",
+        "long_rename_convergence_ratio",
+        "short_entropy_coverage",
+        "short_baseline_coverage",
+        "long_entropy_coverage",
+        "long_baseline_coverage",
+        # Thư mục và trình tự thao tác
+        "short_dir_spread",
+        "short_repeat_write",
+        "short_read_share",
+        "long_dir_spread",
+        "long_repeat_write",
+        "long_read_share",
+        "long_rename_after_write",
+        "long_read_before_write",
+        "long_repeated_basename",
     ]
