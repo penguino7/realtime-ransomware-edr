@@ -58,6 +58,13 @@ class _GroupBuffer:
         self.distinct_files_order: List[str] = []
         self.ticks_emitted: int = 0
 
+        # Đếm file thay đổi riêng với đường dẫn sinh tick.
+        self.modified_file_count = 0
+        self._modified_paths: Set[str] = set()
+        self._read_paths: Set[str] = set()
+        self._pending_temp: Set[str] = set()
+        self.confirmed_temp_paths: Set[str] = set()
+
         # Trạng thái Entropy gốc & lúc ghi (cộng dồn toàn vòng đời GID)
         self.baseline_map: Dict[str, float] = {}
         self.baseline_by_dir_stem: Dict[Tuple[str, str], float] = {}
@@ -73,6 +80,50 @@ class _GroupBuffer:
         self.long_rename_count: int = 0
         self.long_delete_count: int = 0
         self.long_written_files: Set[str] = set()
+
+    def _reset_temp_save(self, path: str) -> None:
+        self._read_paths.discard(path)
+        self._pending_temp.discard(path)
+        self._pending_temp.discard(path + ".tmp")
+
+    def track_change(self, op: str, source: str, target: str) -> None:
+        # Một chuỗi WRITE, RENAME, DELETE chỉ tính một lần.
+        if op in {"WRITE", "RENAME", "DELETE"}:
+            if source not in self._modified_paths:
+                self.modified_file_count += 1
+            if source != target:
+                self._modified_paths.discard(source)
+            self._modified_paths.add(target)
+
+        # Chỉ xác nhận sau READ x, WRITE x.tmp, RENAME x.tmp -> x.
+        self.confirmed_temp_paths.discard(target)
+        if op == "READ":
+            self._read_paths.add(target)
+        elif op == "WRITE" and target.endswith(".tmp") and target[:-4] in self._read_paths:
+            self._pending_temp.add(target)
+        elif op == "RENAME" and source != target:
+            self.confirmed_temp_paths.discard(source)
+            if source in self._pending_temp and source == target + ".tmp":
+                self.confirmed_temp_paths.add(source)
+            self._reset_temp_save(source)
+            self._reset_temp_save(target)
+        elif op == "DELETE":
+            self._reset_temp_save(target)
+
+    def rename_entropy(self, source: str, target: str) -> None:
+        # Giữ baseline gốc, thay trạng thái ghi của đích bằng của nguồn.
+        if source in self.baseline_map:
+            self.record_baseline(target, self.baseline_map[source])
+        pair = self.file_write_entropy.pop(source, None)
+        if pair is None:
+            self.file_write_entropy.pop(target, None)
+        else:
+            self.file_write_entropy[target] = pair
+
+        self.large_write_seen.discard(target)
+        if source in self.large_write_seen:
+            self.large_write_seen.remove(source)
+            self.large_write_seen.add(target)
 
     def record_baseline(self, path: str, entropy: float) -> None:
         if path in self.baseline_map:
@@ -143,6 +194,7 @@ class _GroupBuffer:
         return {
             "events": events,
             "distinct_files": target_set,
+            "confirmed_temp_paths": self.confirmed_temp_paths & target_set,
             "entropy_pairs": entropy_pairs,
         }
 
@@ -164,7 +216,9 @@ class _GroupBuffer:
         return {
             "start_time": self.long_start_time if self.long_start_time is not None else 0.0,
             "end_time": self.long_end_time,
-            "distinct_files": self.distinct_files_seen,
+            "distinct_files": self.distinct_files_seen.copy(),
+            "confirmed_temp_paths": self.confirmed_temp_paths.copy(),
+            "modified_file_count": self.modified_file_count,
             "write_ops": self.long_write_ops,
             "read_ops": self.long_read_ops,
             "write_bytes": self.long_write_bytes,
@@ -175,7 +229,7 @@ class _GroupBuffer:
         }
 
 
-# Quản lý cửa sổ trượt đa tầng theo GroupId và phát Tick mỗi N_BASE file riêng biệt.
+# Mỗi GID phát một tick sau N_BASE đường dẫn đích mới.
 class WindowManager:
     def __init__(
         self,
@@ -226,7 +280,7 @@ class WindowManager:
         else:
             target_path = old_path
 
-        if not target_path:
+        if not old_path or not target_path:
             return None
 
         # Bước 1: Bỏ qua CREATE/READ vào thư mục hệ điều hành chỉ-đọc (không tính vào thời gian/Tick)
@@ -257,14 +311,10 @@ class WindowManager:
         size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
         entropy = float(event.get("entropy") if event.get("entropy") not in (None, "") else -1.0)
 
-        # Bước 2: Kế thừa baseline & Write-Entropy khi đổi tên file
-        if op == "RENAME" and old_path and old_path != target_path:
-            if old_path in buf.baseline_map and target_path not in buf.baseline_map:
-                buf.record_baseline(target_path, buf.baseline_map[old_path])
-            if old_path in buf.file_write_entropy:
-                buf.file_write_entropy[target_path] = buf.file_write_entropy[old_path]
-            if old_path in buf.large_write_seen:
-                buf.large_write_seen.add(target_path)
+        # Bước 2: Theo dõi file thay đổi và chuyển entropy khi đổi tên.
+        buf.track_change(op, old_path, target_path)
+        if op == "RENAME" and old_path != target_path:
+            buf.rename_entropy(old_path, target_path)
 
         # Bước 3: First-Read-Wins cập nhật baseline từ OP_READ (ByteOffset == 0 -> entropy >= 0)
         if op == "READ" and entropy >= 0.0:

@@ -1,14 +1,13 @@
 import csv
 import re
 import warnings
-from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..Core.Config import Config
 from ..Features.FeatureExtractor import FeatureExtractor
-from ..Features.WindowManager import WindowManager, _norm_path
+from ..Features.WindowManager import WindowManager
 from .LogCleaner import RAW_COLUMNS, discover_sessions
 
 
@@ -82,8 +81,6 @@ class DatasetBuilder:
         self.window_manager.reset()
         vectors = []
         completed = set()
-        changed_paths = defaultdict(set)
-        modified_count = Counter()
         family = self._family(sid, label)
 
         with file_path.open("r", newline="", encoding="utf-8-sig") as f:
@@ -96,16 +93,6 @@ class DatasetBuilder:
                 # Bỏ qua GID đã đủ tick
                 if gid in completed:
                     continue
-                if self.include_metadata and row["operation"] in {"WRITE", "RENAME", "DELETE"}:
-                    # Ước lượng theo đường dẫn, gộp lần đổi tên
-                    old = _norm_path(row["file_path"])
-                    paths = changed_paths[gid]
-                    if old not in paths:
-                        modified_count[gid] += 1
-                        paths.add(old)
-                    if row["operation"] == "RENAME" and row["new_file_path"]:
-                        paths.discard(old)
-                        paths.add(_norm_path(row["new_file_path"]))
                 tick_data = self.window_manager.add_event(row)
                 if tick_data is None:
                     continue
@@ -124,7 +111,7 @@ class DatasetBuilder:
                 if self.include_metadata:
                     vec.update(
                         timestamp_sec=float(row["timestamp_sec"]),
-                        modified_file_count=modified_count[gid],
+                        modified_file_count=long_w["modified_file_count"],
                         family=family,
                     )
                 vectors.append(vec)

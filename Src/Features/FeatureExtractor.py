@@ -1,4 +1,5 @@
 import os
+from math import fsum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
@@ -29,6 +30,7 @@ class FeatureExtractor:
         self.monitored_extensions: Set[str] = (
             monitored_extensions if monitored_extensions is not None else Config.MONITORED_EXTENSIONS
         )
+        self.compound_extensions = tuple(ext for ext in self.monitored_extensions if ext.count(".") > 1)
         self.max_read_to_write_ratio: float = (
             max_read_to_write_ratio if max_read_to_write_ratio is not None else self.MAX_READ_TO_WRITE_RATIO
         )
@@ -40,7 +42,7 @@ class FeatureExtractor:
         return round(min(read_ops / write_ops, self.max_read_to_write_ratio), 4)
 
     # Gom số liệu cơ bản dùng chung (hỗ trợ cả 'events' thô lẫn bộ đếm tích lũy của Long Window)
-    def  _summarize_window(self, w: Dict[str, Any]) -> Dict[str, Any]:
+    def _summarize_window(self, w: Dict[str, Any]) -> Dict[str, Any]:
         distinct_files: Set[str] = set(w.get("distinct_files", ()))
         entropy_pairs: Iterable[Tuple[float, float]] = w.get("entropy_pairs", ())
 
@@ -95,9 +97,9 @@ class FeatureExtractor:
         valid_pairs = [(float(h), float(d)) for (h, d) in entropy_pairs if float(h) >= 0.0]
         k = len(valid_pairs)
         if k > 0:
-            mean_entropy = round(sum(h for h, _ in valid_pairs) / k, 4)
+            mean_entropy = round(fsum(h for h, _ in valid_pairs) / k, 4)
             max_entropy_diff = round(max(d for _, d in valid_pairs), 4)
-            entropy_diff = round(sum(d for _, d in valid_pairs) / k, 4)
+            entropy_diff = round(fsum(d for _, d in valid_pairs) / k, 4)
             high_entropy_ratio = round(
                 sum(1 for h, _ in valid_pairs if h >= self.high_entropy_threshold) / k,
                 4,
@@ -108,7 +110,8 @@ class FeatureExtractor:
             entropy_diff = 0.0
             high_entropy_ratio = 0.0
 
-        # Thống kê đuôi mở rộng trên distinct_files
+        # File tạm đã xác nhận chỉ bị loại khỏi tử số new_ext_ratio.
+        confirmed_temp = w.get("confirmed_temp_paths", ())
         unique_exts: Set[str] = set()
         new_ext_count = 0
         for fpath in distinct_files:
@@ -116,7 +119,11 @@ class FeatureExtractor:
             ext = ext.lower()
             if ext:
                 unique_exts.add(ext)
-                if ext not in self.monitored_extensions:
+                if (
+                    ext not in self.monitored_extensions
+                    and fpath not in confirmed_temp
+                    and not fpath.lower().endswith(self.compound_extensions)
+                ):
                     new_ext_count += 1
 
         denom_f = total_files + self.epsilon
