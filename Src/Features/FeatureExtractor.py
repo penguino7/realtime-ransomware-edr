@@ -51,13 +51,11 @@ class FeatureExtractor:
             stats[f"{prefix}_baseline_coverage"] = _ratio(len(diffs), count)
         return stats
 
-    # Short và Medium dùng các sự kiện thuộc cửa sổ.
+    # Short và Medium dùng bộ đếm theo đường dẫn.
     def _recent_stats(self, window: Dict[str, Any], prefix: str) -> Dict[str, float]:
-        events = window["events"]
         paths = window["distinct_files"]
-        ops = Counter(ev["operation"] for ev in events)
-        reads, writes = ops["READ"], ops["WRITE"]
-        elapsed = events[-1]["timestamp"] - events[0]["timestamp"] if events else 0.0
+        reads, writes = window["read_count"], window["write_count"]
+        elapsed = window["end_time"] - window["start_time"]
         duration = max(0.0, round(elapsed, 6))
         seconds = max(duration, self.min_duration_floor)
         extensions = {ntpath.splitext(p)[1] for p in paths} - {""}
@@ -65,13 +63,13 @@ class FeatureExtractor:
             f"{prefix}_duration_sec": duration,
             f"{prefix}_write_ops_per_sec": _ratio(writes, seconds),
             f"{prefix}_read_to_write_ratio": self._read_to_write_ratio(reads, writes),
-            f"{prefix}_rename_count": ops["RENAME"],
-            f"{prefix}_delete_count": ops["DELETE"],
+            f"{prefix}_rename_count": window["rename_count"],
+            f"{prefix}_delete_count": window["delete_count"],
             f"{prefix}_ext_diversity": _ratio(len(extensions), len(paths) + self.epsilon),
             **self._entropy_stats(window, prefix),
         }
         if prefix == "short":
-            size = sum(ev["size_bytes"] for ev in events if ev["operation"] == "WRITE")
+            size = window["write_bytes"]
             files = max(len(paths), 1)
             stats.update(
                 short_read_ops_per_sec=_ratio(reads, seconds),

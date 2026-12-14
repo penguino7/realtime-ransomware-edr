@@ -1,6 +1,7 @@
 import ntpath
-from collections import Counter
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
+from typing import Any, Dict, NamedTuple, Optional, Set, Tuple
 
 try:
     from ..Core.Config import Config
@@ -56,14 +57,35 @@ class _Rename(NamedTuple):
     after_write: bool
 
 
+@dataclass(slots=True)
+class _RecentFile:
+    first_timestamp: float
+    reads: int = 0
+    writes: int = 0
+    write_bytes: int = 0
+    renames: int = 0
+    deletes: int = 0
+
+    def update(self, op: str, size_bytes: int) -> None:
+        if op == "READ":
+            self.reads += 1
+        elif op == "WRITE":
+            self.writes += 1
+            self.write_bytes += size_bytes
+        elif op == "RENAME":
+            self.renames += 1
+        elif op == "DELETE":
+            self.deletes += 1
+
+
 class _GroupBuffer:
-    def __init__(self, gid: int, process_name: str) -> None:
+    def __init__(self, gid: int, process_name: str, recent_limit: int) -> None:
         self.gid: int = gid
         self.process_name: str = process_name
 
-        self.recent_events: List[Dict[str, Any]] = []
+        self.recent_limit = recent_limit
+        self.recent_files: OrderedDict[str, _RecentFile] = OrderedDict()
         self.distinct_files_seen: Set[str] = set()
-        self.distinct_files_order: List[str] = []
         self.ticks_emitted: int = 0
 
         # Đếm file thay đổi riêng với đường dẫn sinh tick.
@@ -194,25 +216,40 @@ class _GroupBuffer:
             "modified_parts": [self.modified_parts[p] for p in modified],
         }
 
+    def track_recent(self, path: str, op: str, size_bytes: int, ts: float) -> None:
+        # Thứ tự theo lần xuất hiện đầu tiên, không đưa đường dẫn cũ trở lại.
+        stats = self.recent_files.get(path)
+        if stats is None:
+            if path in self.distinct_files_seen:
+                return
+            self.distinct_files_seen.add(path)
+            if len(self.recent_files) == self.recent_limit:
+                self.recent_files.popitem(last=False)
+            stats = _RecentFile(ts)
+            self.recent_files[path] = stats
+        stats.update(op, size_bytes)
+
     def _slice_recent_window(self, file_limit: int, *, short: bool = False) -> Dict[str, Any]:
-        paths = set(self.distinct_files_order[-file_limit:])
+        ordered = list(self.recent_files)[-file_limit:]
+        files = [self.recent_files[p] for p in ordered]
+        paths = set(ordered)
+        # Tick luôn kết thúc bằng một đường dẫn mới thuộc cả hai cửa sổ.
         window = {
-            "events": [ev for ev in self.recent_events if ev["target_path"] in paths],
+            "start_time": files[0].first_timestamp,
+            "end_time": self.long_end_time,
+            "read_count": sum(f.reads for f in files),
+            "write_count": sum(f.writes for f in files),
+            "rename_count": sum(f.renames for f in files),
+            "delete_count": sum(f.deletes for f in files),
             "distinct_files": paths,
             "entropy_pairs": [
                 self.file_write_entropy[p] for p in paths if p in self.file_write_entropy
             ],
         }
         if short:
+            window["write_bytes"] = sum(f.write_bytes for f in files)
             window.update(self._path_stats(paths))
         return window
-
-    def trim_recent_events(self, medium_size: int) -> None:
-        if len(self.distinct_files_order) > medium_size:
-            active = set(self.distinct_files_order[-medium_size:])
-            self.recent_events = [
-                ev for ev in self.recent_events if ev["target_path"] in active
-            ]
 
     def build_long_window(self) -> Dict[str, Any]:
         paths = self.distinct_files_seen.copy()
@@ -243,6 +280,8 @@ class WindowManager:
         self.medium_window_size: int = (
             medium_window_size if medium_window_size is not None else Config.MEDIUM_WINDOW_SIZE
         )
+        if min(self.n_base, self.short_window_size, self.medium_window_size) < 1:
+            raise ValueError("Kích thước tick và cửa sổ phải lớn hơn 0.")
         self.excluded_processes: Set[str] = (
             excluded_processes if excluded_processes is not None else Config.EXCLUDED_PROCESSES
         )
@@ -289,7 +328,7 @@ class WindowManager:
         if buf is None:
             if op == "DELETE" and "\\$recycle.bin\\" in target_path:
                 return None
-            buf = _GroupBuffer(gid=gid, process_name=proc_raw or "unknown")
+            buf = _GroupBuffer(gid, proc_raw or "unknown", max(self.short_window_size, self.medium_window_size))
             self._buffers[gid] = buf
         elif proc_raw and buf.process_name == "unknown":
             buf.process_name = proc_raw
@@ -327,20 +366,10 @@ class WindowManager:
             buf.long_start_time = ts
         buf.long_end_time = ts
 
-        if target_path not in buf.distinct_files_seen:
-            buf.distinct_files_seen.add(target_path)
-            buf.distinct_files_order.append(target_path)
-
-        buf.recent_events.append({
-            "timestamp": ts,
-            "operation": op,
-            "target_path": target_path,
-            "size_bytes": size_bytes,
-        })
+        buf.track_recent(target_path, op, size_bytes, ts)
 
         if len(buf.distinct_files_seen) >= (buf.ticks_emitted + 1) * self.n_base:
             buf.ticks_emitted += 1
-            buf.trim_recent_events(max(self.short_window_size, self.medium_window_size))
             short_w = buf._slice_recent_window(self.short_window_size, short=True)
             med_w = buf._slice_recent_window(self.medium_window_size)
             long_w = buf.build_long_window()
