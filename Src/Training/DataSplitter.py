@@ -49,6 +49,18 @@ class SessionGroupSplitter:
         self.validate_folds(df, folds)
         return folds
 
+    # Giữ nguyên nhóm phiên và chỉ đổi seed chia fold.
+    def create_repeated_folds(
+        self, df: pd.DataFrame, n_repeats: int = Config.N_REPEATS
+    ) -> dict[int, list[Fold]]:
+        if type(n_repeats) is not int or n_repeats < 1:
+            raise ValueError("Số lần lặp phải là số nguyên dương")
+        repeats = {}
+        for seed in range(self.random_state, self.random_state + n_repeats):
+            splitter = SessionGroupSplitter(self.group_col, self.target_col, self.n_splits, seed)
+            repeats[seed] = splitter.create_folds(df)
+        return repeats
+
     # Chỉ số theo vị trí dòng, dùng với iloc
     def validate_folds(self, df: pd.DataFrame, folds: list[Fold]) -> None:
         if len(folds) != self.n_splits:

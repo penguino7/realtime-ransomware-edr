@@ -36,13 +36,11 @@ class FeatureExtractor:
     # Chỉ các lần ghi có baseline mới đóng góp vào ΔH.
     def _entropy_stats(self, window: Dict[str, Any], prefix: str) -> Dict[str, float]:
         pairs = window["entropy_pairs"]
-        values = [h for h, _ in pairs]
         diffs = [d for _, d in pairs if d is not None]
-        count = len(values)
+        count = len(pairs)
         stats = {
-            f"{prefix}_mean_entropy": _ratio(fsum(values), count),
             f"{prefix}_high_entropy_ratio": _ratio(
-                sum(h >= self.high_entropy_threshold for h in values), count
+                sum(h >= self.high_entropy_threshold for h, _ in pairs), count
             ),
             f"{prefix}_valid_dh": _ratio(fsum(diffs), len(diffs)),
         }

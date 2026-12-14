@@ -19,6 +19,7 @@ class Config:
     INTERIM_TEST_DIR: Path = DATA_DIR / "InterimTest"
     PROCESSED_DATA_DIR: Path = DATA_DIR / "Processed"
     MODELS_DIR: Path = PROJECT_ROOT / "Models"
+    MODEL_FILENAME: str = "random_forest.joblib"
     REPORTS_DIR: Path = PROJECT_ROOT / "Reports"
     FIGURES_DIR: Path = REPORTS_DIR / "Figures"
     DATASET_FILENAME: str = "dataset.csv"
@@ -71,15 +72,7 @@ class Config:
     ENTROPY_SAMPLE_SIZE: int = 65536
     HIGH_ENTROPY_THRESHOLD: float = 7.0
 
-    # 4. Bộ lọc file và tiến trình
-    MONITORED_EXTENSIONS: Set[str] = {
-        ".docx", ".xlsx", ".pdf", ".txt", ".csv", ".json",
-        ".py", ".sql", ".html", ".xml", ".cpp",
-        ".db", ".sqlite", ".ini", ".yaml", ".log",
-        ".jpg", ".png",
-        ".rar", ".7z", ".zip", ".tar.gz",
-    }
-
+    # 4. Bộ lọc tiến trình
     EXCLUDED_PROCESSES: Set[str] = {
         "ransomagent.exe",
         "searchprotocolhost.exe",
@@ -90,6 +83,7 @@ class Config:
     # 5. Huấn luyện
     RANDOM_STATE: int = 42
     N_SPLITS: int = 5
+    N_REPEATS: int = 5
     N_ITER: int = 20
     THRESHOLD_MIN: float = 0.10
     THRESHOLD_MAX: float = 0.90
@@ -99,11 +93,10 @@ class Config:
     CONFIRM_WINDOW: int = 3
     CONFIRM_REQUIRED: int = 2
     MAX_TARGET_FPR: float = 0.005
-    MAX_FALSE_CONFIRMATIONS: int = 0  # Số phiên benign bị xác nhận nhầm trên OOF
     EDR_TICKS: tuple[int, ...] = (1, 3, 5, 10)
     EDS_ALPHA: float = 0.8
 
-    # 7. Đặc trưng V5 theo thứ tự trong Documents/Features.md
+    # 7. 43 đặc trưng V5, bỏ entropy trung bình ở cả ba cửa sổ
     FEATURE_NAMES: List[str] = [
         # Short
         "short_duration_sec",
@@ -113,7 +106,6 @@ class Config:
         "short_write_ops_per_file",
         "short_write_bytes_per_file",
         "short_read_to_write_ratio",
-        "short_mean_entropy",
         "short_valid_max_dh",
         "short_valid_dh",
         "short_high_entropy_ratio",
@@ -125,7 +117,6 @@ class Config:
         "med_duration_sec",
         "med_write_ops_per_sec",
         "med_read_to_write_ratio",
-        "med_mean_entropy",
         "med_high_entropy_ratio",
         "med_rename_count",
         "med_delete_count",
@@ -133,7 +124,6 @@ class Config:
         "med_valid_dh",
         # Long
         "long_duration_sec",
-        "long_mean_entropy",
         "long_valid_dh",
         "long_high_entropy_ratio",
         "long_unique_rename",

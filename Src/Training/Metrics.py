@@ -56,6 +56,7 @@ def summarize_sessions(ticks: pd.DataFrame) -> pd.DataFrame:
             ticks=("tick_index", "size"),
             alerts=("alert", "sum"),
             confirmations=("confirmed", "sum"),
+            notifications=("notify", "sum"),
             first_alert_tick=("alert_tick", "min"),
             first_confirmed_tick=("confirmed_tick", "min"),
             accuracy=("correct", "mean"),

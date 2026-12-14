@@ -11,6 +11,7 @@ from ..Core.Config import Config
 class Detection(NamedTuple):
     alert: bool
     confirmed: bool
+    notify: bool
 
 
 class DetectionRule:
@@ -28,9 +29,11 @@ class DetectionRule:
         self.window = window
         self.required = required
         self._history: dict[tuple[str, int], deque[tuple[int, bool]]] = {}
+        self._notified: set[tuple[str, int]] = set()
 
     def reset(self) -> None:
         self._history.clear()
+        self._notified.clear()
 
     # Xử lý một tick theo thứ tự trong GID
     def update(
@@ -56,7 +59,11 @@ class DetectionRule:
             history.popleft()
         history.append((tick_index, alert))
         confirmed = alert and sum(hit for _, hit in history) >= self.required
-        return Detection(alert, confirmed)
+        # Chỉ thông báo lần xác nhận đầu tiên của GID trong phiên.
+        notify = confirmed and key not in self._notified
+        if notify:
+            self._notified.add(key)
+        return Detection(alert, confirmed, notify)
 
     # Mỗi lượt đánh giá có lịch sử riêng
     def apply(self, data: pd.DataFrame, probabilities: np.ndarray | pd.Series) -> pd.DataFrame:
@@ -72,7 +79,7 @@ class DetectionRule:
 
         ordered = data[keys].reset_index(drop=True).sort_values(keys)
         rule = DetectionRule(self.threshold, self.window, self.required)
-        flags = np.empty((len(data), 2), dtype=bool)
+        flags = np.empty((len(data), 3), dtype=bool)
         for i, sample_id, gid, tick in ordered.itertuples(name=None):
             flags[i] = rule.update(sample_id, gid, tick, scores[i])
-        return data.assign(score=scores, alert=flags[:, 0], confirmed=flags[:, 1])
+        return data.assign(score=scores, alert=flags[:, 0], confirmed=flags[:, 1], notify=flags[:, 2])
