@@ -95,6 +95,16 @@ HRESULT EventQueue_PopBatch(EVENT_QUEUE *q, IRP_RECORD *batch, ULONG capacity,
     return hr;
 }
 
+ULONG EventQueue_DiscardPending(EVENT_QUEUE *q)
+{
+    AcquireSRWLockExclusive(&q->Lock);
+    ULONG count = q->Stats.CurrentQueued;
+    q->Head = q->Tail;
+    q->Stats.CurrentQueued = 0;
+    ReleaseSRWLockExclusive(&q->Lock);
+    return count;
+}
+
 void EventQueue_Close(EVENT_QUEUE *q)
 {
     AcquireSRWLockExclusive(&q->Lock);

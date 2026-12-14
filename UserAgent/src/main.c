@@ -9,6 +9,7 @@
 #include "driver_listener.h"
 #include "event_queue.h"
 #include "irp_logger.h"
+#include "pipe_server.h"
 
 static HANDLE g_hStopEvent = NULL;
 static HANDLE g_hCleanupDoneEvent = NULL;
@@ -34,7 +35,7 @@ static BOOL WINAPI ConsoleCtrlHandler(_In_ DWORD CtrlType)
             if (g_hStopEvent != NULL) {
                 SetEvent(g_hStopEvent);
             }
-            /* Cho luong chinh toi da 3s de xa Ring Buffer va dong file CSV truoc khi OS tat console */
+            // Chờ tối đa 3 giây để dừng các luồng.
             if (g_hCleanupDoneEvent != NULL) {
                 WaitForSingleObject(g_hCleanupDoneEvent, 3000);
             }
@@ -135,13 +136,16 @@ static void PrintUsage(void)
 {
     printf("RansomAgent.exe [--collect] [ten_file.csv]\n"
            "RansomAgent.exe --out ten_file.csv\n"
-           "Mac dinh: Data\\Raw\\irp_YYYYMMDD_HHMMSS.csv\n");
+           "  CSV mac dinh: Data\\Raw\\irp_YYYYMMDD_HHMMSS.csv\n"
+           "RansomAgent.exe --monitor\n"
+           "  Truyen su kien qua Named Pipe, khong ghi CSV.\n");
 }
 
-static int RunCollection(const WCHAR *csvPath)
+static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
 {
     EVENT_QUEUE *queue = NULL;
     IRP_LOGGER *logger = NULL;
+    PIPE_SERVER *server = NULL;
     DWORD status = 0;
     int result = 1;
     HRESULT hr = DriverListener_Connect();
@@ -174,24 +178,27 @@ static int RunCollection(const WCHAR *csvPath)
         goto cleanup;
     }
 
-    hr = IrpLogger_Start(queue, csvPath, &logger);
+    hr = csvPath ? IrpLogger_Start(queue, csvPath, &logger) : PipeServer_Start(queue, &server);
     if (FAILED(hr)) {
-        fprintf(stderr, "[ERROR] Khoi tao CSV that bai (hr=0x%08lX).\n", (ULONG)hr);
+        fprintf(stderr, "[ERROR] Khoi tao %s that bai (hr=0x%08lX).\n",
+                csvPath ? "CSV" : "Named Pipe", (ULONG)hr);
         goto cleanup;
     }
 
     wprintf(L"[+] Ket noi thanh cong %ls (Driver status = %lu)\n", RANSOM_PORT_NAME, status);
-    wprintf(L"[+] Dang ghi log vao: %ls\n[*] Nhan Ctrl+C de dung va luu file...\n", csvPath);
-    while (DriverListener_IsRunning() && IrpLogger_IsRunning(logger)) {
+    if (logger) wprintf(L"[+] Dang ghi log vao: %ls\n", csvPath);
+    wprintf(L"[*] Nhan Ctrl+C de dung...\n");
+    while (DriverListener_IsRunning() &&
+           (server ? PipeServer_IsRunning(server) : IrpLogger_IsRunning(logger))) {
         DWORD wait = WaitForSingleObject(g_hStopEvent, 500);
         if (wait == WAIT_TIMEOUT) continue;
         if (wait == WAIT_OBJECT_0) result = 0;
         break;
     }
-    if (result != 0) fprintf(stderr, "[ERROR] Phien thu dung dot ngot.\n");
+    if (result != 0) fprintf(stderr, "[ERROR] Agent dung dot ngot.\n");
 
 cleanup:
-    // Dừng bên gửi trước, sau đó xả hàng đợi và đóng CSV.
+    // Dừng listener trước khi đóng hàng đợi.
     DriverListener_Disconnect();
     if (queue) EventQueue_Close(queue);
     if (logger) {
@@ -202,6 +209,21 @@ cleanup:
         wprintf(L"[DONE] RowsWritten=%lld | TotalPushed=%lld | Dropped=%lld | WriteErrors=%lld\n",
                 logStats.RowsWritten, queueStats.TotalPushed, queueStats.DroppedFull, logStats.WriteErrors);
         if (logStats.WriteErrors || queueStats.CurrentQueued) result = 1;
+    }
+    if (server) {
+        PIPE_SERVER_STATS pipe;
+        EVENT_QUEUE_STATS stats;
+        hr = PipeServer_Finish(server, &pipe);
+        EventQueue_GetStats(queue, &stats);
+        LONG64 dropped = stats.DroppedFull + pipe.Skipped + pipe.Failed + stats.CurrentQueued;
+        wprintf(L"[DONE] TotalPushed=%lld | Sent=%lld | Dropped=%lld | Connections=%lu | Timeouts=%lu\n"
+                L"       QueueFull=%lld | Skipped=%lld | Failed=%lld | Pending=%lu\n",
+                stats.TotalPushed, pipe.Sent, dropped, pipe.Connections, pipe.Timeouts,
+                stats.DroppedFull, pipe.Skipped, pipe.Failed, stats.CurrentQueued);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[ERROR] Named Pipe (hr=0x%08lX).\n", (ULONG)hr);
+            result = 1;
+        }
     }
     EventQueue_Destroy(queue);
     return result;
@@ -215,27 +237,26 @@ int wmain(int argc, wchar_t *argv[])
         PrintUsage();
         return 0;
     }
-    if (argc > 1 && !_wcsicmp(argv[1], L"--monitor")) {
-        fprintf(stderr, "[ERROR] Che do --monitor chua duoc ho tro.\n");
-        return 2;
-    }
-
-    int index = 1;
-    if (index < argc && !_wcsicmp(argv[index], L"--collect")) index++;
-    if (index < argc && !_wcsicmp(argv[index], L"--out")) {
-        if (++index == argc) {
-            PrintUsage();
-            return 2;
+    BOOL monitor = argc > 1 && !_wcsicmp(argv[1], L"--monitor");
+    int index = monitor ? 2 : 1;
+    if (!monitor) {
+        if (index < argc && !_wcsicmp(argv[index], L"--collect")) index++;
+        if (index < argc && !_wcsicmp(argv[index], L"--out")) {
+            index++;
+            if (index == argc) {
+                PrintUsage();
+                return 2;
+            }
         }
+        if (index < argc) name = argv[index++];
     }
-    if (index < argc) name = argv[index++];
     if (index != argc || (name && name[0] == L'-')) {
         PrintUsage();
         return 2;
     }
 
     WCHAR csvPath[MAX_PATH * 2];
-    if (!BuildOutputCsvPath(name, csvPath, ARRAYSIZE(csvPath))) {
+    if (!monitor && !BuildOutputCsvPath(name, csvPath, ARRAYSIZE(csvPath))) {
         fprintf(stderr, "[ERROR] Duong dan CSV trong Data\\Raw khong hop le.\n");
         return 1;
     }
@@ -244,7 +265,7 @@ int wmain(int argc, wchar_t *argv[])
     g_hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_hCleanupDoneEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (g_hStopEvent && g_hCleanupDoneEvent && SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE)) {
-        result = RunCollection(csvPath);
+        result = RunAgent(monitor ? NULL : csvPath);
         SetEvent(g_hCleanupDoneEvent);
         SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
     } else {

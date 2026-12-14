@@ -34,6 +34,8 @@ HRESULT EventQueue_PopBatch(
     _Out_ ULONG *Count);
 
 void EventQueue_GetStats(_In_ EVENT_QUEUE *Queue, _Out_ EVENT_QUEUE_STATS *Stats);
+// Bỏ dữ liệu cũ khi bắt đầu một kết nối realtime mới.
+ULONG EventQueue_DiscardPending(_In_ EVENT_QUEUE *Queue);
 void EventQueue_Close(_In_ EVENT_QUEUE *Queue);
 // Chỉ giải phóng sau khi các luồng sử dụng hàng đợi đã dừng.
 void EventQueue_Destroy(_In_opt_ EVENT_QUEUE *Queue);

@@ -21,6 +21,7 @@ $sourceRelPaths = @(
     "src\driver_listener.c",
     "src\event_queue.c",
     "src\irp_logger.c",
+    "src\pipe_server.c",
     "src\main.c"
 )
 
@@ -67,7 +68,7 @@ if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
 echo [2/2] Linking bin\RansomAgent.exe...
 link.exe /nologo /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /INCREMENTAL:NO ^
   /LIBPATH:"$sdkLib" ^
-  fltLib.lib ^
+  fltLib.lib advapi32.lib ^
   /OUT:"bin\RansomAgent.exe" $objInputs
 
 if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
