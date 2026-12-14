@@ -99,6 +99,7 @@ class Config:
     CONFIRM_WINDOW: int = 3
     CONFIRM_REQUIRED: int = 2
     MAX_TARGET_FPR: float = 0.005
+    MAX_FALSE_CONFIRMATIONS: int = 0  # Số phiên benign bị xác nhận nhầm trên OOF
     EDR_TICKS: tuple[int, ...] = (1, 3, 5, 10)
     EDS_ALPHA: float = 0.8
 
