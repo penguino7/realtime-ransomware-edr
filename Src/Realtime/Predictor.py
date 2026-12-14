@@ -57,6 +57,9 @@ class Predictor:
         # Dùng khi bắt đầu phiên mới cùng WindowManager.
         self._rule.reset()
 
+    def remove_group(self, sample_id: str, gid: int) -> None:
+        self._rule.remove_group(sample_id, gid)
+
     def _score(self, tick: Mapping[str, Any]) -> tuple[float, float]:
         import numpy as np
         from pandas import DataFrame

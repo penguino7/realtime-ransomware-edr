@@ -290,6 +290,9 @@ class WindowManager:
     def reset(self) -> None:
         self._buffers.clear()
 
+    def remove_group(self, gid: int) -> None:
+        self._buffers.pop(gid, None)
+
     # Phát ba cửa sổ khi đủ một tick.
     def add_event(
         self, event: Dict[str, Any]

@@ -79,17 +79,21 @@ class ProcessTracker:
 
     def stream_io(self, client: PipeClient) -> Iterator[dict]:
         # Cập nhật theo thứ tự trên pipe, chỉ chuyển I/O sang WindowManager.
-        connection = None
-        for event in client.stream():
-            if connection != client.connection_id:
-                self.reset()
-                connection = client.connection_id
-            proc = self._track(event)
-            if proc is None:
-                continue
-            if proc.image_path and event.get("process_name") != proc.process_name:
-                event = {**event, "process_name": proc.process_name}
-            yield event
+        self.reset()
+        for event in client.stream(on_disconnect=self.reset):
+            io = self.track_event(event)
+            if event["operation"] == "GROUP_EXIT":
+                self.remove_group(int(event["gid"]))
+            if io is not None:
+                yield io
+
+    def track_event(self, event: dict) -> dict | None:
+        proc = self._track(event)
+        if proc is None:
+            return None
+        if proc.image_path and event.get("process_name") != proc.process_name:
+            return {**event, "process_name": proc.process_name}
+        return event
 
     def update(self, event: Mapping[str, Any]) -> bool:
         # True khi bản ghi là I/O của nhóm chưa kết thúc.

@@ -35,6 +35,11 @@ class DetectionRule:
         self._history.clear()
         self._notified.clear()
 
+    def remove_group(self, sample_id: str, gid: int) -> None:
+        key = (sample_id, gid)
+        self._history.pop(key, None)
+        self._notified.discard(key)
+
     # Xử lý một tick theo thứ tự trong GID
     def update(
         self, sample_id: str, gid: int, tick_index: int, probability: float

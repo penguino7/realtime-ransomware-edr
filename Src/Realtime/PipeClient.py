@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from threading import Event
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Callable, Iterator
 
 
 PIPE_NAME = r"\\.\pipe\RansomAgentEvents"
@@ -150,6 +150,8 @@ class PipeClient:
         _process_name.cache_clear()
         log.info("Đã kết nối %s V%d, lần %d, agent_dropped=%d",
                  PIPE_NAME, self._version, self.connection_id, dropped)
+        if self._version == 1:
+            log.warning("V1 không gửi GROUP_EXIT. Trạng thái nhóm sẽ được giữ đến hết phiên.")
 
     def read_exact(self, size: int) -> bytes:
         pipe = self._pipe
@@ -253,9 +255,11 @@ class PipeClient:
         self._stats.batches += 1
         self._stats.received += count
         self._stats.invalid += count - len(events)
+        if len(events) != count:
+            log.warning("Đã bỏ %d bản ghi không hợp lệ.", count - len(events))
         return events
 
-    def stream(self) -> Iterator[dict]:
+    def stream(self, *, on_disconnect: Callable[[], None] | None = None) -> Iterator[dict]:
         self._stop.clear()
         waiting = False
         try:
@@ -270,6 +274,8 @@ class PipeClient:
                     if not _retryable(exc):
                         raise
                     if not waiting:
+                        if on_disconnect is not None and self.connection_id:
+                            on_disconnect()
                         log.warning("Đang chờ UserAgent (%s).", exc)
                         waiting = True
                     self._stop.wait(self.retry_interval)
