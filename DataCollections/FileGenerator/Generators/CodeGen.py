@@ -1,5 +1,4 @@
 
-import random
 from pathlib import Path
 from typing import Optional, List
 from faker import Faker
@@ -19,11 +18,15 @@ class SourceCodeGenerator(BaseFileGenerator):
         super().__init__(faker)
         self.lang = lang.lower().lstrip(".") if lang else None
 
-    def generate(self, file_path: Path) -> None:
+    def generate(self, file_path: Path, target_bytes: int | None = None) -> None:
         """
         Xác định định dạng ngôn ngữ và xuất file mã nguồn ra đĩa.
         """
         ext = self.lang or file_path.suffix.lstrip(".").lower()
+
+        if target_bytes and ext in ("sql", "xml", "html"):
+            from .TextGen import write_records
+            return write_records(file_path, target_bytes, self.faker, ext)
 
         if ext == "py":
             content = self._generate_python()
@@ -55,7 +58,7 @@ class SourceCodeGenerator(BaseFileGenerator):
             self._py_template_ml_trainer,
             self._py_template_system_utils,
         ]
-        return random.choice(templates)()
+        return self.faker.random.choice(templates)()
 
     def _py_template_api_controller(self) -> str:
         """Mẫu 1: RESTful API Controller (Flask / FastAPI style)"""
@@ -65,7 +68,7 @@ class SourceCodeGenerator(BaseFileGenerator):
             '"""',
             f"API Controller: {service_name} Router",
             f"Tác giả: {self.faker.name()}",
-            f"Phiên bản: {random.randint(1, 3)}.{random.randint(0, 9)}.{random.randint(0, 9)}",
+            f"Phiên bản: {self.faker.random.randint(1, 3)}.{self.faker.random.randint(0, 9)}.{self.faker.random.randint(0, 9)}",
             '"""',
             "from fastapi import APIRouter, HTTPException, Depends, status",
             "from pydantic import BaseModel, EmailStr, Field",
@@ -117,7 +120,7 @@ class SourceCodeGenerator(BaseFileGenerator):
     def _py_template_data_pipeline(self) -> str:
         """Mẫu 2: Data Pipeline & ETL Processor (Pandas / Data Cleaning style)"""
         pipeline_name = self.faker.word().capitalize() + "ETLPipeline"
-        batch_size = random.choice([100, 250, 500, 1000])
+        batch_size = self.faker.random.choice([100, 250, 500, 1000])
         lines = [
             '"""',
             f"Pipeline: {pipeline_name}",
@@ -171,8 +174,8 @@ class SourceCodeGenerator(BaseFileGenerator):
 
     def _py_template_ml_trainer(self) -> str:
         """Mẫu 3: Machine Learning Model Trainer (Scikit-Learn style)"""
-        model_type = random.choice(["RandomForestClassifier", "GradientBoostingClassifier", "LogisticRegression"])
-        n_estimators = random.choice([50, 100, 200])
+        model_type = self.faker.random.choice(["RandomForestClassifier", "GradientBoostingClassifier", "LogisticRegression"])
+        n_estimators = self.faker.random.choice([50, 100, 200])
         lines = [
             '"""',
             f"Huấn luyện mô hình phân loại: {model_type}",
@@ -188,7 +191,7 @@ class SourceCodeGenerator(BaseFileGenerator):
             "def build_model(random_state: int = 42):",
             f"    model = {model_type}(",
             f"        n_estimators={n_estimators},",
-            f"        max_depth={random.choice([5, 8, 12, None])},",
+            f"        max_depth={self.faker.random.choice([5, 8, 12, None])},",
             f"        random_state=random_state,",
             f"        n_jobs=-1",
             f"    )",
@@ -260,7 +263,7 @@ class SourceCodeGenerator(BaseFileGenerator):
             self._sql_template_banking,
             self._sql_template_human_resources,
         ]
-        return random.choice(templates)()
+        return self.faker.random.choice(templates)()
 
     def _sql_template_ecommerce(self) -> str:
         """Mẫu SQL 1: E-Commerce Store (Khách hàng, Đơn hàng, Sản phẩm)"""
@@ -291,13 +294,13 @@ class SourceCodeGenerator(BaseFileGenerator):
             f"CREATE INDEX idx_orders_customer ON orders(customer_email);",
             "",
         ]
-        for _ in range(random.randint(6, 12)):
+        for _ in range(self.faker.random.randint(6, 12)):
             prod = self.faker.catch_phrase().replace("'", "''")
-            price = round(random.uniform(15.0, 1200.0), 2)
-            qty = random.randint(5, 200)
+            price = round(self.faker.random.uniform(15.0, 1200.0), 2)
+            qty = self.faker.random.randint(5, 200)
             lines.append(
                 f"INSERT INTO products (sku, product_name, category_id, unit_price, stock_quantity) "
-                f"VALUES ('SKU-{random.randint(1000, 9999)}', '{prod}', {random.randint(1, 10)}, {price}, {qty});"
+                f"VALUES ('SKU-{self.faker.random.randint(1000, 9999)}', '{prod}', {self.faker.random.randint(1, 10)}, {price}, {qty});"
             )
         lines.append("")
         lines.append(f"SELECT p.category_id, COUNT(p.product_id) AS total_items, SUM(p.stock_quantity * p.unit_price) AS total_inventory_value FROM products p GROUP BY p.category_id;")
@@ -327,10 +330,10 @@ class SourceCodeGenerator(BaseFileGenerator):
             f");",
             "",
         ]
-        for _ in range(random.randint(6, 10)):
-            acc = f"VIB{random.randint(10000000, 99999999)}"
+        for _ in range(self.faker.random.randint(6, 10)):
+            acc = f"VIB{self.faker.random.randint(10000000, 99999999)}"
             name = self.faker.name().replace("'", "''")
-            bal = round(random.uniform(500.0, 250000.0), 2)
+            bal = round(self.faker.random.uniform(500.0, 250000.0), 2)
             lines.append(
                 f"INSERT INTO accounts (account_number, account_holder, id_card_number, current_balance) "
                 f"VALUES ('{acc}', '{name}', '{self.faker.ssn()}', {bal});"
@@ -354,11 +357,11 @@ class SourceCodeGenerator(BaseFileGenerator):
             f");",
             "",
         ]
-        for _ in range(random.randint(6, 12)):
+        for _ in range(self.faker.random.randint(6, 12)):
             name = self.faker.name().replace("'", "''")
-            dept = random.choice(["Kỹ thuật", "Kinh doanh", "Nhân sự", "Tài chính", "Marketing"])
+            dept = self.faker.random.choice(["Kỹ thuật", "Kinh doanh", "Nhân sự", "Tài chính", "Marketing"])
             job = self.faker.job().replace("'", "''")
-            sal = random.randint(15, 80) * 1000000
+            sal = self.faker.random.randint(15, 80) * 1000000
             lines.append(
                 f"INSERT INTO employees (full_name, department, job_title, base_salary, hire_date) "
                 f"VALUES ('{name}', '{dept}', '{job}', {sal}, '{self.faker.date()}');"
@@ -372,8 +375,8 @@ class SourceCodeGenerator(BaseFileGenerator):
     # =========================================================================
     def _generate_html(self) -> str:
         title = self.faker.catch_phrase()
-        theme = random.choice(["#007bff", "#28a745", "#dc3545", "#6f42c1", "#fd7e14"])
-        rows_count = random.randint(8, 20)
+        theme = self.faker.random.choice(["#007bff", "#28a745", "#dc3545", "#6f42c1", "#fd7e14"])
+        rows_count = self.faker.random.randint(8, 20)
         lines = [
             "<!DOCTYPE html>",
             "<html lang='vi'>",
@@ -398,7 +401,7 @@ class SourceCodeGenerator(BaseFileGenerator):
             "            <tbody>",
         ]
         for i in range(1, rows_count + 1):
-            rev = f"{random.randint(100, 990) * 10000:,} đ"
+            rev = f"{self.faker.random.randint(100, 990) * 10000:,} đ"
             lines.append(f"                <tr><td>{i}</td><td>{self.faker.name()}</td><td>{self.faker.phone_number()}</td><td>{rev}</td></tr>")
         lines.extend([
             "            </tbody>",
@@ -410,7 +413,7 @@ class SourceCodeGenerator(BaseFileGenerator):
         return "\n".join(lines)
 
     def _generate_xml(self) -> str:
-        root_tag = random.choice(["catalog", "inventory", "export_data", "system_audit"])
+        root_tag = self.faker.random.choice(["catalog", "inventory", "export_data", "system_audit"])
         lines = [
             "<?xml version='1.0' encoding='UTF-8'?>",
             f"<{root_tag} timestamp='{self.faker.iso8601()}'>",
@@ -420,11 +423,11 @@ class SourceCodeGenerator(BaseFileGenerator):
             f"    </meta>",
             f"    <items>",
         ]
-        for i in range(1, random.randint(8, 16)):
+        for i in range(1, self.faker.random.randint(8, 16)):
             lines.append(f"        <item id='{i}'>")
             lines.append(f"            <name>{self.faker.word().capitalize()}</name>")
-            lines.append(f"            <status>{random.choice(['ACTIVE', 'INACTIVE', 'ARCHIVED'])}</status>")
-            lines.append(f"            <score>{round(random.uniform(1.0, 99.9), 2)}</score>")
+            lines.append(f"            <status>{self.faker.random.choice(['ACTIVE', 'INACTIVE', 'ARCHIVED'])}</status>")
+            lines.append(f"            <score>{round(self.faker.random.uniform(1.0, 99.9), 2)}</score>")
             lines.append(f"        </item>")
         lines.append("    </items>")
         lines.append(f"</{root_tag}>")
@@ -457,8 +460,8 @@ class SourceCodeGenerator(BaseFileGenerator):
             "};",
             "",
             "int main() {",
-            f"    {class_name} obj({random.randint(100, 999)}, \"{self.faker.word()}\");",
-            f"    for (int i = 0; i < {random.randint(5, 15)}; ++i) obj.appendValue(i * 10);",
+            f"    {class_name} obj({self.faker.random.randint(100, 999)}, \"{self.faker.word()}\");",
+            f"    for (int i = 0; i < {self.faker.random.randint(5, 15)}; ++i) obj.appendValue(i * 10);",
             "    return 0;",
             "}"
         ])
@@ -490,11 +493,11 @@ class SourceCodeGenerator(BaseFileGenerator):
         return "\n".join([
             "/**",
             f" * Module xử lý nghiệp vụ: {mod}",
-            f" * Phiên bản: {random.randint(1, 4)}.{random.randint(0, 9)}",
+            f" * Phiên bản: {self.faker.random.randint(1, 4)}.{self.faker.random.randint(0, 9)}",
             " */",
             f"const {mod}Config = {{",
-            f"    timeoutMs: {random.choice([3000, 5000, 10000])},",
-            f"    retries: {random.randint(2, 5)},",
+            f"    timeoutMs: {self.faker.random.choice([3000, 5000, 10000])},",
+            f"    retries: {self.faker.random.randint(2, 5)},",
             f"    endpoint: 'https://api.internal.corp/{mod}'",
             "};",
             "",

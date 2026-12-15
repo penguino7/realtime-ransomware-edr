@@ -1,3 +1,4 @@
+import os
 import random
 import shutil
 import subprocess
@@ -68,7 +69,7 @@ class CompressionWorkload(BaseWorkload):
                 continue
             p = Path(path_str)
             if p.exists() and p.is_file() and keyword in p.name.lower():
-                return p
+                return p.resolve()
         return None
 
     # Thực thi nén danh sách file thành tệp archive bằng engine đã chọn
@@ -79,24 +80,29 @@ class CompressionWorkload(BaseWorkload):
         output_archive: Path,
         password: Optional[str] = None,
     ) -> bool:
+        # Giữ cây thư mục khi nhiều file có cùng tên.
+        base = Path(os.path.commonpath([p.parent for p in files]))
+        output_archive = output_archive.resolve()
         list_file = output_archive.parent / f"{engine}_filelist_{output_archive.stem}.tmp"
         try:
             with open(list_file, "w", encoding="utf-8") as f:
                 for file_path in files:
-                    f.write(f"{file_path}\n")
+                    f.write(f"{file_path.relative_to(base)}\n")
 
             if engine == "7zip":
-                cmd = [str(self.seven_zip_bin), "a", "-t7z", "-mx=5"]
+                cmd = [str(self.seven_zip_bin), "a", "-t7z", "-mx=5", "-scsUTF-8"]
                 if password:
                     cmd.append(f"-p{password}")
                 cmd.extend([str(output_archive), f"@{list_file}", "-y"])
             else:
-                cmd = [str(self.winrar_bin), "a", "-ibck", "-inul", "-y"]
+                cmd = [str(self.winrar_bin), "a", "-ibck", "-inul", "-y", "-scfl"]
                 if password:
                     cmd.append(f"-p{password}")
                 cmd.extend([str(output_archive), f"@{list_file}"])
 
-            process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            process = subprocess.run(cmd, cwd=base, capture_output=True, check=False)
+            if process.returncode:
+                print(f"[!] {engine} lỗi nén {process.returncode}", process.stderr.decode(errors="replace")[:500])
             return process.returncode == 0
         finally:
             if list_file.exists():
@@ -160,15 +166,21 @@ class CompressionWorkload(BaseWorkload):
             else len(files)
         )
         selected_files = self.select_files_clustered(files, target_count=target_count, locality_ratio=0.85)
-        batches = [selected_files[i : i + self.batch_size] for i in range(0, len(selected_files), self.batch_size)]
+        # Không thể tính đường dẫn tương đối giữa hai ổ đĩa.
+        by_drive = {}
+        for file in selected_files:
+            by_drive.setdefault(file.drive.casefold(), []).append(file)
+        batches = [group[i:i + self.batch_size] for group in by_drive.values()
+                   for i in range(0, len(group), self.batch_size)]
 
         engine = random.choice(self.available_engines)
         dest_dir = next((d for d in self.target_dirs if d.exists()), self.target_dirs[0])
         dest_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = int(time.time())
+        timestamp = time.time_ns()
 
         created_archives: List[Path] = []
         created_extract_dirs: List[Path] = []
+        completed = 0
         compressed_total = 0
         encrypted_batches = 0
 
@@ -182,19 +194,22 @@ class CompressionWorkload(BaseWorkload):
 
                 print(f"[*] Lô {batch_idx + 1}/{len(batches)}: nén {len(batch_files)} files bằng {engine} [{enc_label}]...")
                 ok = self._compress_batch(engine, batch_files, archive, password=password)
+                if archive.exists():
+                    created_archives.append(archive)
                 if not ok or not archive.exists():
                     continue
-
-                created_archives.append(archive)
-                compressed_total += len(batch_files)
-                if is_encrypted:
-                    encrypted_batches += 1
 
                 # Giải nén sang thư mục con riêng cho từng lô và giữ nguyên nhịp burst/pause tự nhiên
                 extract_dir = dest_dir / f"Temp_Extracted_{timestamp}_{batch_idx + 1}"
                 extract_dir.mkdir(parents=True, exist_ok=True)
                 created_extract_dirs.append(extract_dir)
-                self._extract_batch(engine, archive, extract_dir, password=password)
+                if not self._extract_batch(engine, archive, extract_dir, password=password):
+                    print(f"[!] Lỗi giải nén lô {batch_idx + 1}")
+                    continue
+                completed += 1
+                compressed_total += len(batch_files)
+                if is_encrypted:
+                    encrypted_batches += 1
 
                 if batch_idx < len(batches) - 1:
                     self.burst_or_pause(batch_idx, burst_size=2, burst_delay=(0.15, 0.4), pause_range=(1.5, 3.0))
@@ -203,13 +218,13 @@ class CompressionWorkload(BaseWorkload):
                 self.random_delay(0.3, 0.6)
                 self._cleanup_artifacts(created_archives, created_extract_dirs)
 
-        status = "success" if created_archives else "failed"
-        print(f"[+] Hoàn thành {len(created_archives)}/{len(batches)} lô nén & giải nén ({compressed_total} files, {engine}).")
+        status = "success" if completed == len(batches) else "failed"
+        print(f"[+] Hoàn thành {completed}/{len(batches)} lô nén & giải nén ({compressed_total} files, {engine}).")
         return {
             "workload": self.name,
             "status": status,
             "engine": engine,
-            "batches_completed": len(created_archives),
+            "batches_completed": completed,
             "files_compressed": compressed_total,
             "encrypted_batches": encrypted_batches,
         }

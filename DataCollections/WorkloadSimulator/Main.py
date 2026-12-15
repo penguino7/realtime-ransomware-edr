@@ -79,6 +79,8 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Đường dẫn tùy chỉnh tới file thực thi 7z.exe hoặc WinRAR.exe."
     )
+    parser.add_argument("--session", help="Mã phiên DecoyDocs đã tạo.")
+    parser.add_argument("--metadata-dir", type=Path, help="Nơi lưu manifest của phiên.")
     return parser.parse_args()
 
 
@@ -95,7 +97,21 @@ def main() -> None:
         sys.exit(1)
 
     custom_dirs: Optional[List[Path]] = [Path(args.dir)] if args.dir else None
+    if args.metadata_dir and not args.session:
+        sys.exit("Cần --session khi dùng --metadata-dir.")
+    inputs = None
+    if args.session:
+        from DataCollections.FileGenerator.Managers.ManifestManager import DEFAULT_METADATA, ManifestManager
+
+        metadata = ManifestManager(args.metadata_dir or DEFAULT_METADATA)
+        try:
+            custom_dirs, inputs = metadata.inputs(args.session, Path(args.dir) if args.dir else None)
+        except (ValueError, OSError) as error:
+            sys.exit(str(error))
+        print(f"Phiên {args.session} | {len(inputs)} file còn tồn tại")
     manager = WorkloadManager(target_dirs=custom_dirs, custom_tool_path=args.tool_path)
+    for workload in manager.workloads.values():
+        workload.session_files = inputs
 
     print("\n" + "=" * 60)
     print("      WORKLOAD SIMULATOR - GIẢ LẬP HÀNH VI LÀNH TÍNH")

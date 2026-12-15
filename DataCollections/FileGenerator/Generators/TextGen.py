@@ -1,71 +1,54 @@
-"""
-Bộ sinh các tệp tin văn bản text (.txt) và dữ liệu có cấu trúc (.json, .csv).
-"""
-
-import json
-import csv
-import random
 from pathlib import Path
-from typing import List, Dict, Any
+
 from faker import Faker
+
 from .Base import BaseFileGenerator
 
 
-class TextDocumentGenerator(BaseFileGenerator):
-    """
-    Tạo các file văn bản text với nội dung ngẫu nhiên
-    """
+# Mỗi bản ghi hoàn chỉnh, không cắt giữa chuỗi UTF-8.
+def write_records(path: Path, target: int, faker: Faker, kind: str) -> None:
+    formats = {
+        "csv": ("id,item,quantity\n", "{i},{item},{qty}\n", ""),
+        "json": ("[\n", '  {{"id":{i},"item":"{item}","quantity":{qty}}}', "\n]\n"),
+        "html": ("<!doctype html><title>Orders</title><table>\n",
+                 "<tr><td>{i}</td><td>{item}</td><td>{qty}</td></tr>\n", "</table>"),
+        "xml": ("<orders>\n", '  <item id="{i}" quantity="{qty}">{item}</item>\n', "</orders>"),
+        "sql": ("CREATE TABLE orders(id INTEGER PRIMARY KEY, item TEXT, quantity INTEGER);\n",
+                "INSERT INTO orders VALUES ({i}, '{item}', {qty});\n", ""),
+        "log": ("", "2025-05-01 10:{minute:02}:{second:02} INFO order={i} item={item} quantity={qty}\n", ""),
+        "ini": ("", "[store_{i}]\nitem={item}\ncapacity={qty}\n", ""),
+        "yaml": ("stores:\n", "  - id: {i}\n    item: {item}\n    capacity: {qty}\n", ""),
+    }
+    header, row, footer = formats[kind]
+    rng = faker.random
+    items = [f"{word}-{rng.randrange(1000)}" for word in faker.words(nb=32) if word.isalpha()]
+    with path.open("wb") as stream:
+        stream.write(header.encode())
+        i = 0
+        while stream.tell() < target - len(footer):
+            if i and kind == "json":
+                stream.write(b",\n")
+            i += 1
+            record = row.format(i=i, item=rng.choice(items), qty=rng.randrange(1, 5000),
+                                minute=i // 60 % 60, second=i % 60)
+            stream.write(record.encode())
+        stream.write(footer.encode())
 
-    def generate(self, file_path: Path) -> None:
-        """
-        Sinh file văn bản UTF-8 chứa từ 5 đến 15 đoạn văn ngẫu nhiên.
-        Đảm bảo dung lượng từ vài KB đến vài chục KB với phân bố byte đồng đều.
-        """
-        num_paragraphs = random.randint(5, 15)
-        content = "\n\n".join(self.faker.paragraphs(nb=num_paragraphs))
-        file_path.write_text(content, encoding="utf-8")
+
+class TextDocumentGenerator(BaseFileGenerator):
+    def generate(self, file_path: Path, target_bytes: int = 3000) -> None:
+        paragraphs = [self.faker.paragraph(nb_sentences=6).encode() for _ in range(24)]
+        with file_path.open("wb") as stream:
+            while stream.tell() < target_bytes:
+                stream.write(self.faker.random.choice(paragraphs) + b"\n\n")
 
 
 class StructuredDataGenerator(BaseFileGenerator):
-    """
-    Tạo các file văn bản có cấu trúc như json , csv 
-    """
-
     def __init__(self, faker: Faker, file_type: str = "json") -> None:
-        
         super().__init__(faker)
         self.file_type = file_type.lower()
         if self.file_type not in ("json", "csv"):
-            raise ValueError(f"Loại file không hợp lệ: {self.file_type}. Chỉ hỗ trợ 'json' hoặc 'csv'.")
+            raise ValueError(f"Định dạng không hợp lệ {file_type}")
 
-    def _generate_records(self, count: int = 25) -> List[Dict[str, Any]]:
-        """
-        Sinh danh sách bản ghi mẫu với các trường dữ liệu thực tế.        """
-        records = []
-        for i in range(1, count + 1):
-            records.append({
-                "record_id": i,
-                "full_name": self.faker.name(),
-                "email": self.faker.email(),
-                "phone_number": self.faker.phone_number(),
-                "residential_address": self.faker.address().replace("\n", ", "),
-                "account_balance": round(random.uniform(250.0, 15000.0), 2),
-                "created_at": self.faker.date_time_this_decade().strftime("%Y-%m-%d %H:%M:%S")
-            })
-        return records
-
-    def generate(self, file_path: Path) -> None:
-        """
-        Ghi dữ liệu có cấu trúc ra file JSON hoặc CSV tương ứng.
-        """
-        records = self._generate_records(count=random.randint(20, 50))
-
-        if self.file_type == "json":
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(records, f, indent=4, ensure_ascii=False)
-        elif self.file_type == "csv":
-            with open(file_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
-                writer.writeheader()
-                writer.writerows(records)
-
+    def generate(self, file_path: Path, target_bytes: int = 3000) -> None:
+        write_records(file_path, target_bytes, self.faker, self.file_type)

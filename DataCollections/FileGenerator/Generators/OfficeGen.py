@@ -1,73 +1,74 @@
-"""
-Tạo các tài liệu văn phòng chuẩn Microsoft Office (.docx, .xlsx).
-"""
-
-import random
+import re
+from io import BytesIO
 from pathlib import Path
-from faker import Faker
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
 import docx
 import openpyxl
+from faker import Faker
+from openpyxl.drawing.image import Image
+
 from .Base import BaseFileGenerator
+from .ImageGen import picture
 
 
 class OfficeDocumentGenerator(BaseFileGenerator):
-    """
-    Tạo các tệp tin tài liệu Word (.docx) và bảng tính Excel (.xlsx)
-    """
-
     def __init__(self, faker: Faker, doc_type: str = "docx") -> None:
         super().__init__(faker)
         self.doc_type = doc_type.lower()
-        if self.doc_type not in ("docx", "xlsx"):
-            raise ValueError(f"Định dạng Office không hợp lệ: {self.doc_type}. Chỉ hỗ trợ 'docx' hoặc 'xlsx'.")
+        if self.doc_type not in ("docx", "xlsx", "pptx"):
+            raise ValueError(f"Định dạng Office không hợp lệ {self.doc_type}")
 
-    def generate(self, file_path: Path) -> None:
-    
-        if self.doc_type == "docx":
-            self._generate_docx(file_path)
-        elif self.doc_type == "xlsx":
-            self._generate_xlsx(file_path)
+    def generate(self, file_path: Path, target_bytes: int = 40_000) -> None:
+        rng = self.faker.random
+        overhead = {"docx": 38000, "xlsx": 7500, "pptx": 30000}[self.doc_type]
+        photo = picture(rng, target_bytes - overhead) if target_bytes > overhead + 3000 else None
+        build = {"docx": self._word, "xlsx": self._excel, "pptx": self._slides}
+        buffer = BytesIO()
+        build[self.doc_type](photo).save(buffer)
+        # Giữ hash ổn định khi tạo lại cùng seed.
+        with ZipFile(buffer) as source, ZipFile(file_path, "w") as dest:
+            for name in source.namelist():
+                content = source.read(name)
+                if name == "docProps/core.xml":
+                    content = re.sub(rb"\d{4}-\d\d-\d\dT[\d:.]+Z", b"2025-01-01T00:00:00Z", content)
+                dest.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
 
-    def _generate_docx(self, file_path: Path) -> None:
-        """
-        Tạo tệp Word .docx chứa tiêu đề, thông tin tác giả và các đoạn văn bản giả lập.
-        """
+    def _word(self, photo):
         doc = docx.Document()
-
-        # Thêm tiêu đề chính và metadata
         doc.add_heading(self.faker.sentence(nb_words=6), level=1)
-        doc.add_paragraph(f"Tác giả: {self.faker.name()} | Ngày tạo: {self.faker.date()}")
+        doc.add_paragraph(f"Tác giả {self.faker.name()}")
+        for _ in range(self.faker.random.randint(3, 7)):
+            doc.add_paragraph(self.faker.paragraph(nb_sentences=5))
+        if photo:
+            doc.add_picture(photo, width=docx.shared.Inches(5))
+        return doc
 
-        # Thêm các đoạn văn bản với khoảng cách dòng chuẩn
-        for _ in range(random.randint(3, 7)):
-            p = doc.add_paragraph(self.faker.paragraph(nb_sentences=random.randint(4, 8)))
-            p.paragraph_format.space_after = docx.shared.Pt(10)
+    def _excel(self, photo):
+        book = openpyxl.Workbook()
+        ws = book.active
+        ws.title = "Financial_Summary"
+        ws.append(["Mã giao dịch", "Khách hàng", "Thành phố", "Số tiền (USD)", "Trạng thái"])
+        rng = self.faker.random
+        for i in range(rng.randint(20, 50)):
+            ws.append([f"TXN-{1000 + i}", self.faker.name(), self.faker.city(),
+                       round(rng.uniform(100, 5000), 2), rng.choice(("Pending", "Approved", "Audited"))])
+        if photo:
+            image = Image(photo)
+            image.width, image.height = 420, 280
+            ws.add_image(image, "G2")
+        return book
 
-        doc.save(str(file_path))
+    def _slides(self, photo):
+        from pptx import Presentation
+        from pptx.util import Inches
 
-    def _generate_xlsx(self, file_path: Path) -> None:
-        """
-        Tạo tệp Excel .xlsx chứa bảng tính tài chính với số liệu và trạng thái giao dịch.
-        """
-        workbook = openpyxl.Workbook()
-        worksheet = workbook.active
-        worksheet.title = "Financial_Summary"
-
-        # Định nghĩa dòng tiêu đề cột
-        headers = ["Mã giao dịch", "Khách hàng", "Thành phố", "Số tiền (USD)", "Trạng thái"]
-        worksheet.append(headers)
-
-        # Bơm các dòng dữ liệu mẫu
-        statuses = ["Completed", "Pending", "Approved", "Audited"]
-        row_count = random.randint(20, 50)
-
-        for i in range(1, row_count + 1):
-            worksheet.append([
-                f"TXN-{1000 + i}",
-                self.faker.name(),
-                self.faker.city(),
-                round(random.uniform(100.0, 5000.0), 2),
-                random.choice(statuses)
-            ])
-
-        workbook.save(str(file_path))
+        slides = Presentation()
+        for i in range(3):
+            slide = slides.slides.add_slide(slides.slide_layouts[1])
+            slide.shapes.title.text = self.faker.sentence(nb_words=4)
+            if i == 1 and photo:
+                slide.shapes.add_picture(photo, Inches(1), Inches(2), width=Inches(7))
+            else:
+                slide.placeholders[1].text = "\n".join(self.faker.sentences(nb=4))
+        return slides

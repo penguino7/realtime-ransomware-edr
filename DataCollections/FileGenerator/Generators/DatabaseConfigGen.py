@@ -29,12 +29,18 @@ class DatabaseConfigFileGenerator(BaseFileGenerator):
         super().__init__(faker)
         self.file_type = file_type.lower().lstrip(".") if file_type else None
 
-    def generate(self, file_path: Path) -> None:
+    def generate(self, file_path: Path, target_bytes: int | None = None) -> None:
         """
         Xác định định dạng tệp tin và thực thi logic sinh dữ liệu tương ứng.
         """
         ext = self.file_type or file_path.suffix.lstrip(".").lower()
         file_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if target_bytes:
+            if ext in ("db", "sqlite", "sqlite3"):
+                return self._sized_database(file_path, target_bytes)
+            from .TextGen import write_records
+            return write_records(file_path, target_bytes, self.faker, ext)
 
         if ext in ("db", "sqlite", "sqlite3"):
             self._generate_sqlite_database(file_path)
@@ -254,3 +260,19 @@ class DatabaseConfigFileGenerator(BaseFileGenerator):
             log_lines.append(f"{ts} [{level:<5}] [{app_name}] [PID:{random.randint(1000, 9999)}] - {action}")
 
         return "\n".join(log_lines)
+
+    def _sized_database(self, path: Path, target: int) -> None:
+        from contextlib import closing
+
+        rng = self.faker.random
+        names = [self.faker.name() for _ in range(32)]
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA page_size=1024")
+            db.execute("CREATE TABLE invoices(id INTEGER PRIMARY KEY, customer TEXT, amount INTEGER)")
+            while True:
+                remaining = target - db.execute("PRAGMA page_count").fetchone()[0] * 1024
+                if remaining <= 0:
+                    break
+                rows = ((rng.choice(names), rng.randrange(100, 500000))
+                        for _ in range(max(8, remaining // 32)))
+                db.executemany("INSERT INTO invoices(customer, amount) VALUES (?, ?)", rows)

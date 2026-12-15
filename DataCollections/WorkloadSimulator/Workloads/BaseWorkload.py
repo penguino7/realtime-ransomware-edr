@@ -33,6 +33,7 @@ class BaseWorkload(ABC):
     def __init__(self, target_dirs: Optional[List[Path]] = None, name: str = "BaseWorkload") -> None:
        
         self.name = name
+        self.session_files: list[Path] | None = None
         self.target_dirs: List[Path] = target_dirs or self._default_directories()
 
     def _default_directories(self) -> List[Path]:
@@ -54,56 +55,38 @@ class BaseWorkload(ABC):
 
     # Thu thập danh sách tệp trong mục tiêu (ưu tiên đọc từ decoy_registry.json)
     def find_files(self, extensions: Optional[List[str]] = None, recursive: bool = True) -> List[Path]:
-        found_files: List[Path] = []
-        ext_set = (
-            {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
-            if extensions
-            else None
-        )
+        roots = [Path(d).resolve() for d in self.target_dirs]
+        allowed = {f".{e.lower().lstrip('.')}" if e else "" for e in extensions or []}
 
-        # 1. Fast-path: Đọc từ decoy_registry.json để tránh mọi hành vi quét thư mục gây nhiễu Procmon
+        def matches(path: Path) -> bool:
+            if allowed and path.suffix.lower() not in allowed:
+                return False
+            if path.suffix.lower() == ".tmp" or path.name == "decoy_registry.json":
+                return False
+            try:
+                resolved = path.resolve()
+                inside = any(resolved.is_relative_to(root) if recursive else resolved.parent == root
+                             for root in roots)
+                return inside and path.is_file() and not path.is_symlink()
+            except (OSError, RuntimeError):
+                return False
+
+        # Phiên chỉ dùng file gốc còn tồn tại trong manifest.
+        if self.session_files is not None:
+            return [file for file in self.session_files if matches(file)]
+
         registry_path = self._find_registry_path()
         if registry_path:
             try:
-                raw_entries = json.loads(registry_path.read_text(encoding="utf-8"))
-                for entry in raw_entries:
-                    file_path = Path(entry)
-                    # Lọc nhanh đuôi file trên bộ nhớ RAM
-                    if ext_set and file_path.suffix.lower() not in ext_set:
-                        continue
-                    # Chỉ kiểm tra tồn tại thực tế nếu đã vượt qua bộ lọc extension
-                    try:
-                        if file_path.is_file():
-                            found_files.append(file_path)
-                    except (OSError, PermissionError):
-                        continue
-
-                if found_files:
-                    return found_files
-            except Exception:
-                # Nếu xảy ra bất kỳ sự cố nào khi đọc registry, chuyển sang fallback
+                entries = json.loads(registry_path.read_text(encoding="utf-8"))
+                files = [p for p in map(Path, entries) if matches(p)]
+                if files:
+                    return files
+            except (OSError, ValueError, TypeError):
                 pass
 
-        # 2. Fallback: Quét đĩa rglob truyền thống khi không có registry hoặc registry rỗng
-        for directory in self.target_dirs:
-            try:
-                if directory.exists() and directory.is_dir():
-                    pattern_iter = directory.rglob("*") if recursive else directory.glob("*")
-                    for file_path in pattern_iter:
-                        try:
-                            if file_path.is_file():
-                                # Bỏ qua file tạm và file sổ hộ khẩu hệ thống
-                                if file_path.suffix.lower() == ".tmp" or file_path.name == "decoy_registry.json":
-                                    continue
-
-                                if ext_set is None or file_path.suffix.lower() in ext_set:
-                                    found_files.append(file_path)
-                        except (OSError, PermissionError):
-                            continue
-            except (OSError, PermissionError):
-                continue
-
-        return found_files
+        pattern = "**/*" if recursive else "*"
+        return [p for root in roots for p in root.glob(pattern) if matches(p)]
 
     # Chọn tệp ưu tiên gom cụm theo từng thư mục (Folder-Locality)
     def select_files_clustered(

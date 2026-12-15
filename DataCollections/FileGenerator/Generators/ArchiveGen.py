@@ -26,14 +26,22 @@ class ArchiveFileGenerator(BaseFileGenerator):
         super().__init__(faker)
         self.archive_type = archive_type.lower().lstrip(".") if archive_type else None
 
-    def generate(self, file_path: Path) -> None:
+    def generate(self, file_path: Path, target_bytes: int | None = None) -> None:
         """
         Tạo tệp nén và ghi ra đường dẫn mục tiêu.
         """
         ext = self.archive_type or file_path.suffix.lstrip(".").lower()
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if ext in ("tar", "gz", "tar.gz"):
+        if target_bytes and ext == "zip":
+            from .ImageGen import picture
+
+            with zipfile.ZipFile(file_path, "w") as archive:
+                notes = "\n".join(self.faker.paragraphs(nb=5)).encode()
+                archive.writestr(zipfile.ZipInfo("Notes.txt"), notes, zipfile.ZIP_DEFLATED)
+                photo = picture(self.faker.random, max(900, target_bytes - len(notes)))
+                archive.writestr(zipfile.ZipInfo("Photos/Preview.jpg"), photo.getbuffer())
+        elif ext in ("tar", "gz", "tar.gz"):
             self._generate_tar_archive(file_path)
         else:
             self._generate_zip_archive(file_path)

@@ -19,7 +19,7 @@ class BaseFileGenerator(ABC):
         self.faker = faker
 
     @abstractmethod
-    def generate(self, file_path: Path) -> None:
+    def generate(self, file_path: Path, target_bytes: int | None = None) -> None:
         """
         Thực thi logic tạo nội dung hợp lệ (có Magic Bytes chuẩn và Entropy tự nhiên)
         rồi ghi tệp tin ra đĩa cứng.

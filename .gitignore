@@ -35,6 +35,7 @@ MinifilterPlan.md
 
 # Dữ liệu huấn luyện & log thu thập
 /Data/
+/DataCollections/FileGenerator/decoy_registry.json
 *.pml
 *.evtx
 

@@ -65,6 +65,20 @@ class OfficeWorkload(BaseWorkload):
         except Exception:
             return False
 
+    def _modify_pptx(self, file_path: Path) -> bool:
+        from pptx import Presentation
+
+        try:
+            slides = Presentation(str(file_path))
+            page = slides.slides.add_slide(slides.slide_layouts[1])
+            page.shapes.title.text = self.faker.sentence(nb_words=5)
+            page.placeholders[1].text = self.faker.paragraph()
+            slides.save(str(file_path))
+            return True
+        except Exception as error:
+            print(f"Không sửa được {file_path.name} ({error})")
+            return False
+
     # Mở file Text .txt và nối thêm đoạn văn bản mới vào cuối file
     def _modify_txt(self, file_path: Path) -> bool:
         try:
@@ -81,11 +95,11 @@ class OfficeWorkload(BaseWorkload):
 
     # Thực thi kịch bản chỉnh sửa tài liệu văn phòng theo cụm thư mục và nhịp burst/pause
     def execute(self) -> Dict[str, Any]:
-        target_extensions = [".docx", ".xlsx", ".txt"]
+        target_extensions = [".docx", ".xlsx", ".pptx", ".txt"]
         files = self.find_files(extensions=target_extensions)
 
         if not files:
-            print("[!] Không tìm thấy file tài liệu Word/Excel/Text nào trong DecoyDocs.")
+            print("[!] Không tìm thấy file tài liệu Word/Excel/PowerPoint/Text nào trong DecoyDocs.")
             return {"workload": self.name, "status": "skipped", "message": "Không có file văn bản"}
 
         target_count = (
@@ -99,6 +113,7 @@ class OfficeWorkload(BaseWorkload):
         handlers = {
             ".docx": self._modify_docx,
             ".xlsx": self._modify_xlsx,
+            ".pptx": self._modify_pptx,
             ".txt": self._modify_txt,
         }
         modified_count = 0
