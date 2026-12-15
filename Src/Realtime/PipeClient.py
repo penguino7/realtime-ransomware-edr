@@ -8,7 +8,8 @@ import struct
 import time
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from threading import Event
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 from typing import BinaryIO, Callable, Iterator
 
 
@@ -16,6 +17,7 @@ PIPE_NAME = r"\\.\pipe\RansomAgentEvents"
 HEADER = struct.Struct("<4sHHIQ")
 RECORD = struct.Struct("<IIBfqq520s520s")
 MAX_BATCH = 64
+BUFFER_BATCHES = 256  # Tối đa 16.384 sự kiện đã giải mã.
 RETRY_ERRORS = {2, 109, 231, 232, 233}  # Pipe chưa mở, bận hoặc vừa ngắt.
 IO_OPERATIONS = {1: "CREATE", 2: "WRITE", 3: "RENAME", 4: "DELETE", 5: "READ"}
 LIFECYCLE_OPERATIONS = {6: "PROCESS_CREATE", 7: "PROCESS_EXIT", 8: "GROUP_EXIT"}
@@ -36,6 +38,8 @@ class PipeStats:
     received: int = 0
     invalid: int = 0
     agent_dropped: int = 0  # Giá trị tích lũy gần nhất từ agent.
+    peak_batches: int = 0
+    queue_waits: int = 0
 
 
 if os.name == "nt":
@@ -53,6 +57,9 @@ if os.name == "nt":
         wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)
     )
     kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    kernel.OpenThread.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    kernel.OpenThread.restype = wt.HANDLE
+    kernel.CancelSynchronousIo.argtypes = (wt.HANDLE,)
 
 
 def _open_pipe() -> BinaryIO:
@@ -110,6 +117,7 @@ class PipeClient:
         self._base_time: int | None = None
         self._stats = PipeStats()
         self._stop = Event()
+        self._reader: Thread | None = None
 
     def get_stats(self) -> PipeStats:
         return replace(self._stats)
@@ -131,7 +139,8 @@ class PipeClient:
 
     def close(self) -> None:
         self._stop.set()
-        self._disconnect()
+        if self._reader is None:
+            self._disconnect()
 
     def connect(self) -> None:
         if self._pipe is not None:
@@ -236,7 +245,8 @@ class PipeClient:
             count, dropped = self._read_header()
             payload = self.read_exact(count * RECORD.size)
         except (OSError, EOFError, PipeProtocolError):
-            self._stats.disconnects += 1
+            if not self._stop.is_set():
+                self._stats.disconnects += 1
             self._disconnect()
             raise
 
@@ -259,8 +269,7 @@ class PipeClient:
             log.warning("Đã bỏ %d bản ghi không hợp lệ.", count - len(events))
         return events
 
-    def stream(self, *, on_disconnect: Callable[[], None] | None = None) -> Iterator[dict]:
-        self._stop.clear()
+    def _batches(self) -> Iterator[list[dict] | None]:
         waiting = False
         try:
             while not self._stop.is_set():
@@ -274,18 +283,78 @@ class PipeClient:
                     if not _retryable(exc):
                         raise
                     if not waiting:
-                        if on_disconnect is not None and self.connection_id:
-                            on_disconnect()
+                        if self.connection_id:
+                            yield None
                         log.warning("Đang chờ UserAgent (%s).", exc)
                         waiting = True
                     self._stop.wait(self.retry_interval)
                     continue
-                for event in events:
+                if events:
+                    yield events
+        finally:
+            self._disconnect()
+
+    def _receive(self, pending: Queue[list[dict] | Exception | None]) -> None:
+        def enqueue(item: list[dict] | Exception | None) -> bool:
+            while not self._stop.is_set():
+                try:
+                    pending.put(item, timeout=0.1)
+                    self._stats.peak_batches = max(self._stats.peak_batches, pending.qsize())
+                    return True
+                except Full:
+                    self._stats.queue_waits += 1
+            return False
+
+        try:
+            for batch in self._batches():
+                if not enqueue(batch):
+                    break
+        except Exception as exc:
+            enqueue(exc)
+
+    def _stop_reader(self) -> None:
+        self._stop.set()
+        reader = self._reader
+        if reader is None:
+            return
+        reader.join(timeout=0.2)
+        # Hủy ReadFile đang chờ, kể cả khi agent không gửi heartbeat.
+        if os.name == "nt" and reader.is_alive():
+            handle = kernel.OpenThread(0x0001, False, reader.native_id)  # THREAD_TERMINATE
+            if handle:
+                try:
+                    kernel.CancelSynchronousIo(handle)
+                finally:
+                    kernel.CloseHandle(handle)
+        reader.join()
+        self._reader = None
+
+    def stream(self, *, on_disconnect: Callable[[], None] | None = None) -> Iterator[dict]:
+        if self._reader is not None:
+            raise RuntimeError("PipeClient đã có luồng đọc.")
+        self._stop.clear()
+        pending: Queue[list[dict] | Exception | None] = Queue(maxsize=BUFFER_BATCHES)
+        self._reader = Thread(target=self._receive, args=(pending,), name="PipeReader", daemon=True)
+        self._reader.start()
+        try:
+            while not self._stop.is_set():
+                try:
+                    batch = pending.get(timeout=0.1)
+                except Empty:
+                    continue
+                if isinstance(batch, Exception):
+                    raise batch
+                # Reset đúng thứ tự, sau mọi sự kiện của kết nối cũ.
+                if batch is None:
+                    if on_disconnect is not None:
+                        on_disconnect()
+                    continue
+                for event in batch:
                     if self._stop.is_set():
                         return
                     yield event
         finally:
-            self._disconnect()
+            self._stop_reader()
 
 
 if __name__ == "__main__":

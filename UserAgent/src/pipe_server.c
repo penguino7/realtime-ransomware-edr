@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define PIPE_WRITE_TIMEOUT_MS 2000
+#define PIPE_SLOW_WRITE_MS 2000
 #define PIPE_HEARTBEAT_MS 1000
 
 typedef struct _PIPE_FRAME {
@@ -55,16 +55,20 @@ static HANDLE CreateLocalPipe(void)
 }
 
 // Mỗi lần chỉ có một thao tác I/O trên pipe.
-static DWORD WaitForIo(PIPE_SERVER *s, OVERLAPPED *ov, DWORD timeout, DWORD *bytes)
+static DWORD WaitForIo(PIPE_SERVER *s, OVERLAPPED *ov, DWORD slowMs, DWORD *bytes)
 {
     HANDLE events[] = { s->Stop, s->Ready };
-    DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, timeout);
+    DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, slowMs);
+    if (wait == WAIT_TIMEOUT) {
+        // Client đọc chậm. Giữ nguyên lần ghi, vẫn cho phép Ctrl+C.
+        s->Stats.SlowWrites++;
+        wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE);
+    }
     if (wait == WAIT_OBJECT_0 + 1) {
         return GetOverlappedResult(s->Pipe, ov, bytes, FALSE) ? ERROR_SUCCESS : GetLastError();
     }
 
-    DWORD error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_OPERATION_ABORTED;
-    if (wait == WAIT_FAILED) error = GetLastError();
+    DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_OPERATION_ABORTED;
     // Chờ kết thúc trước khi dùng lại OVERLAPPED và bộ đệm.
     CancelIoEx(s->Pipe, ov);
     if (GetOverlappedResult(s->Pipe, ov, bytes, TRUE)) return ERROR_SUCCESS;
@@ -100,7 +104,7 @@ static DWORD WriteFrame(PIPE_SERVER *s, ULONG count)
     if (!WriteFile(s->Pipe, &s->Frame, length, &written, &ov)) {
         DWORD error = GetLastError();
         if (error != ERROR_IO_PENDING) return error;
-        error = WaitForIo(s, &ov, PIPE_WRITE_TIMEOUT_MS, &written);
+        error = WaitForIo(s, &ov, PIPE_SLOW_WRITE_MS, &written);
         if (error) return error;
     }
     return written == length ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
@@ -138,8 +142,7 @@ static HRESULT ServeClients(PIPE_SERVER *s)
         DWORD error = AcceptClient(s);
         if (!error) error = StreamEvents(s);
         if (!error || error == ERROR_OPERATION_ABORTED) break;
-        if (error == ERROR_TIMEOUT) s->Stats.Timeouts++;
-        else if (!ClientDisconnected(error)) return HRESULT_FROM_WIN32(error);
+        if (!ClientDisconnected(error)) return HRESULT_FROM_WIN32(error);
 
         wprintf(L"[-] Mat ket noi client (err=%lu).\n", error);
         if (!DisconnectNamedPipe(s->Pipe)) {

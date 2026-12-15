@@ -236,10 +236,10 @@ cleanup:
         EventQueue_GetStats(queue, &stats);
         LONG64 dropped = stats.DroppedFull + stats.DroppedInvalid +
                          pipe.Skipped + pipe.Failed + stats.CurrentQueued;
-        wprintf(L"[DONE] TotalPushed=%lld | Sent=%lld | Dropped=%lld | Connections=%lu | Timeouts=%lu\n"
+        wprintf(L"[DONE] TotalPushed=%lld | Sent=%lld | Dropped=%lld | Connections=%lu | SlowWrites=%lu\n"
                 L"       QueueFull=%lld (GroupExit=%lld) | Invalid=%lld\n"
                 L"       Skipped=%lld | Failed=%lld | Pending=%lu\n",
-                stats.TotalPushed, pipe.Sent, dropped, pipe.Connections, pipe.Timeouts,
+                stats.TotalPushed, pipe.Sent, dropped, pipe.Connections, pipe.SlowWrites,
                 stats.DroppedFull, stats.DroppedGroupExit, stats.DroppedInvalid,
                 pipe.Skipped, pipe.Failed, stats.CurrentQueued);
         if (FAILED(hr)) {

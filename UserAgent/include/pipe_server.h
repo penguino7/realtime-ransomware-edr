@@ -29,7 +29,7 @@ typedef struct _PIPE_SERVER_STATS {
     LONG64 Skipped;         // Tồn từ trước khi kết nối.
     LONG64 Failed;          // Bản ghi trong frame ghi lỗi hoặc bị hủy.
     ULONG Connections;
-    ULONG Timeouts;
+    ULONG SlowWrites;       // Số lần ghi phải chờ trên 2 giây.
 } PIPE_SERVER_STATS;
 
 HRESULT PipeServer_Start(_In_ EVENT_QUEUE *Queue, _Out_ PIPE_SERVER **OutServer);

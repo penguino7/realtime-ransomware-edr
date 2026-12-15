@@ -2,6 +2,7 @@ import argparse
 import logging
 import sys
 
+from .PipeClient import BUFFER_BATCHES, PipeClient
 from .RealtimeEngine import RealtimeEngine
 
 
@@ -18,7 +19,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     engine = RealtimeEngine()
     logging.info("Đã nạp model | ngưỡng %.2f | chỉ cảnh báo", engine.predictor.threshold)
-    predictions = engine.stream()
+    client = PipeClient()
+    predictions = engine.stream(client)
     try:
         for result in predictions:
             if args.show_ticks:
@@ -38,6 +40,13 @@ def main() -> None:
         logging.info("Đã dừng theo dõi.")
     finally:
         predictions.close()
+        stats = client.get_stats()
+        logging.info(
+            "Pipe | connections=%d | disconnects=%d | received=%d | invalid=%d | "
+            "agent_dropped=%d | peak_batches=%d/%d | queue_waits=%d",
+            stats.connections, stats.disconnects, stats.received, stats.invalid,
+            stats.agent_dropped, stats.peak_batches, BUFFER_BATCHES, stats.queue_waits,
+        )
 
 
 if __name__ == "__main__":
