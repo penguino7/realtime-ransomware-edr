@@ -1,7 +1,7 @@
 import ntpath
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 try:
     from ..Core.Config import Config
@@ -272,6 +272,7 @@ class WindowManager:
         short_window_size: Optional[int] = None,
         medium_window_size: Optional[int] = None,
         excluded_processes: Optional[Set[str]] = None,
+        min_read_baseline_bytes: Optional[int] = None,
     ) -> None:
         self.n_base: int = n_base if n_base is not None else Config.N_BASE
         self.short_window_size: int = (
@@ -282,16 +283,26 @@ class WindowManager:
         )
         if min(self.n_base, self.short_window_size, self.medium_window_size) < 1:
             raise ValueError("Kích thước tick và cửa sổ phải lớn hơn 0.")
+        self.min_read_baseline_bytes: int = (
+            min_read_baseline_bytes
+            if min_read_baseline_bytes is not None
+            else Config.MIN_READ_BASELINE_BYTES
+        )
+        if self.min_read_baseline_bytes < 0:
+            raise ValueError("Ngưỡng kích thước đọc baseline không được âm.")
         self.excluded_processes: Set[str] = (
             excluded_processes if excluded_processes is not None else Config.EXCLUDED_PROCESSES
         )
         self._buffers: Dict[int, _GroupBuffer] = {}
+        self._pending_recycle_reads: Dict[int, List[Tuple[str, float]]] = {}
 
     def reset(self) -> None:
         self._buffers.clear()
+        self._pending_recycle_reads.clear()
 
     def remove_group(self, gid: int) -> None:
         self._buffers.pop(gid, None)
+        self._pending_recycle_reads.pop(gid, None)
 
     # Phát ba cửa sổ khi đủ một tick.
     def add_event(
@@ -323,34 +334,51 @@ class WindowManager:
         if not old_path or not target_path:
             return None
 
+        size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
+        entropy = float(event.get("entropy") if event.get("entropy") not in (None, "") else -1.0)
+
+        # Bỏ qua CREATE/READ/DELETE trong $Recycle.Bin để tránh sinh tick nhiễu (vd. Babuk),
+        # nhưng giữ baseline READ để không mất ΔH nếu ransomware mã hóa trực tiếp trong đó (vd. Ryuk).
+        if op in ("CREATE", "READ", "DELETE") and "\\$recycle.bin\\" in target_path:
+            existing = self._buffers.get(gid)
+            if op == "READ" and entropy >= 0.0 and size_bytes >= self.min_read_baseline_bytes:
+                if existing is not None:
+                    existing.record_baseline(target_path, entropy)
+                    existing.read_paths.add(target_path)
+                else:
+                    self._pending_recycle_reads.setdefault(gid, []).append((target_path, entropy))
+            elif op == "DELETE" and existing is not None:
+                prev_we = existing.file_write_entropy.get(target_path)
+                if prev_we is not None and prev_we[0] == 0.0:
+                    existing.file_write_entropy.pop(target_path, None)
+                    existing.large_write_seen.discard(target_path)
+            return None
+
         # Lọc thao tác mở và đọc trong thư mục hệ thống.
         if op in ("CREATE", "READ") and _is_readonly_os_path(target_path):
             return None
 
         buf = self._buffers.get(gid)
         if buf is None:
-            if op == "DELETE" and "\\$recycle.bin\\" in target_path:
-                return None
             buf = _GroupBuffer(gid, proc_raw or "unknown", max(self.short_window_size, self.medium_window_size))
+            for rec_path, rec_entropy in self._pending_recycle_reads.pop(gid, ()):
+                buf.record_baseline(rec_path, rec_entropy)
+                buf.read_paths.add(rec_path)
             self._buffers[gid] = buf
         elif proc_raw and buf.process_name == "unknown":
             buf.process_name = proc_raw
 
-        # Gỡ mẫu entropy 0 trước khi lọc thùng rác.
+        # Gỡ mẫu entropy 0 trước khi ghi nhận thống kê xóa.
         if op == "DELETE":
             prev_we = buf.file_write_entropy.get(target_path)
             if prev_we is not None and prev_we[0] == 0.0:
                 buf.file_write_entropy.pop(target_path, None)
                 buf.large_write_seen.discard(target_path)
-            if "\\$recycle.bin\\" in target_path:
-                return None
 
         ts = _parse_timestamp_sec(event)
-        size_bytes = int(event.get("size_bytes") or event.get("data_length") or 0)
-        entropy = float(event.get("entropy") if event.get("entropy") not in (None, "") else -1.0)
 
         buf.track_change(op, old_path, target_path)
-        if op == "READ" and entropy >= 0.0:
+        if op == "READ" and entropy >= 0.0 and size_bytes >= self.min_read_baseline_bytes:
             buf.record_baseline(target_path, entropy)
 
         # Giữ mẫu lớn khi gặp phần ghi nhỏ hoặc toàn byte 0.

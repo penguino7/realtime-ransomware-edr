@@ -21,11 +21,13 @@ class FeatureExtractor:
         epsilon: float = Config.EPSILON,
         min_duration_floor: float = Config.MIN_DURATION_FLOOR_SEC,
         high_entropy_threshold: float = Config.HIGH_ENTROPY_THRESHOLD,
+        pos_dh_threshold: float = Config.POS_DH_THRESHOLD,
         max_read_to_write_ratio: float = MAX_READ_TO_WRITE_RATIO,
     ) -> None:
         self.epsilon = epsilon
         self.min_duration_floor = min_duration_floor
         self.high_entropy_threshold = high_entropy_threshold
+        self.pos_dh_threshold = pos_dh_threshold
         self.max_read_to_write_ratio = max_read_to_write_ratio
 
     def _read_to_write_ratio(self, reads: int, writes: int) -> float:
@@ -33,22 +35,40 @@ class FeatureExtractor:
             return self.max_read_to_write_ratio if reads else 0.0
         return round(min(reads / writes, self.max_read_to_write_ratio), 4)
 
-    # Chỉ các lần ghi có baseline mới đóng góp vào ΔH.
+    # Chia ΔH theo tổng file ghi để tránh 1 file baseline lệch kéo cả cửa sổ.
     def _entropy_stats(self, window: Dict[str, Any], prefix: str) -> Dict[str, float]:
         pairs = window["entropy_pairs"]
         diffs = [d for _, d in pairs if d is not None]
+        pos_diffs = [d for d in diffs if d > self.pos_dh_threshold]
         count = len(pairs)
+        total_files = len(window["distinct_files"])
         stats = {
             f"{prefix}_high_entropy_ratio": _ratio(
                 sum(h >= self.high_entropy_threshold for h, _ in pairs), count
             ),
-            f"{prefix}_valid_dh": _ratio(fsum(diffs), len(diffs)),
+            f"{prefix}_effective_dh": _ratio(fsum(diffs), max(count, 1)),
         }
         if prefix == "short":
-            stats["short_valid_max_dh"] = max(diffs, default=0.0)
+            stats["short_effective_max_dh"] = round(
+                max(diffs, default=0.0) * min(len(diffs) / 3.0, 1.0), 4
+            )
         if prefix != "med":
-            stats[f"{prefix}_entropy_coverage"] = _ratio(count, len(window["distinct_files"]))
+            stats[f"{prefix}_entropy_coverage"] = _ratio(count, total_files)
             stats[f"{prefix}_baseline_coverage"] = _ratio(len(diffs), count)
+            stats[f"{prefix}_pos_dh_files_ratio"] = _ratio(len(pos_diffs), total_files)
+            stats[f"{prefix}_high_ent_pos_dh_ratio"] = _ratio(
+                sum(
+                    h >= self.high_entropy_threshold
+                    and d is not None
+                    and d > self.pos_dh_threshold
+                    for h, d in pairs
+                ),
+                total_files,
+            )
+            stats[f"{prefix}_unseen_high_ent_ratio"] = _ratio(
+                sum(h >= self.high_entropy_threshold and d is None for h, d in pairs),
+                count,
+            )
         return stats
 
     # Short và Medium dùng bộ đếm theo đường dẫn.
@@ -63,11 +83,12 @@ class FeatureExtractor:
             f"{prefix}_duration_sec": duration,
             f"{prefix}_write_ops_per_sec": _ratio(writes, seconds),
             f"{prefix}_read_to_write_ratio": self._read_to_write_ratio(reads, writes),
-            f"{prefix}_rename_count": window["rename_count"],
             f"{prefix}_delete_count": window["delete_count"],
             f"{prefix}_ext_diversity": _ratio(len(extensions), len(paths) + self.epsilon),
             **self._entropy_stats(window, prefix),
         }
+        if prefix == "med":
+            stats["med_rename_count"] = window["rename_count"]
         if prefix == "short":
             size = window["write_bytes"]
             files = max(len(paths), 1)
@@ -120,6 +141,7 @@ class FeatureExtractor:
         return {
             **self._recent_stats(short_w, "short"),
             **self._path_stats(short_w, "short"),
+            "short_rename_ratio": _ratio(len(renames), len(short_w["distinct_files"])),
             "short_appended_suffix_ratio": _ratio(sum(r.appended for r in renames), len(renames)),
         }
 
@@ -136,6 +158,7 @@ class FeatureExtractor:
             **self._path_stats(long_w, "long"),
             "long_unique_rename": _ratio(len(renames), files),
             "long_unique_delete": _ratio(long_w["deleted_files_count"], files),
+            "long_appended_suffix_ratio": _ratio(sum(r.appended for r in renames), len(renames)),
             "long_rename_convergence_ratio": self._rename_convergence(renames),
             "long_rename_after_write": _ratio(sum(r.after_write for r in renames), len(renames)),
             "long_read_before_write": _ratio(

@@ -71,6 +71,8 @@ class Config:
     # 3. Entropy theo entropy.h
     ENTROPY_SAMPLE_SIZE: int = 65536
     HIGH_ENTROPY_THRESHOLD: float = 7.0
+    POS_DH_THRESHOLD: float = 0.5
+    MIN_READ_BASELINE_BYTES: int = 16
 
     # 4. Bộ lọc tiến trình
     EXCLUDED_PROCESSES: Set[str] = {
@@ -93,10 +95,11 @@ class Config:
     CONFIRM_WINDOW: int = 3
     CONFIRM_REQUIRED: int = 2
     MAX_TARGET_FPR: float = 0.005
+    MAX_FALSE_CONFIRMATIONS: int = 0
     EDR_TICKS: tuple[int, ...] = (1, 3, 5, 10)
     EDS_ALPHA: float = 0.8
 
-    # 7. 43 đặc trưng V5, bỏ entropy trung bình ở cả ba cửa sổ
+    # 7. 50 đặc trưng V6 (effective_dh + mật độ ΔH>0.5 + unseen high-entropy + rename chuẩn hóa)
     FEATURE_NAMES: List[str] = [
         # Short
         "short_duration_sec",
@@ -106,13 +109,16 @@ class Config:
         "short_write_ops_per_file",
         "short_write_bytes_per_file",
         "short_read_to_write_ratio",
-        "short_valid_max_dh",
-        "short_valid_dh",
+        "short_effective_max_dh",
+        "short_effective_dh",
         "short_high_entropy_ratio",
-        "short_rename_count",
+        "short_rename_ratio",
         "short_delete_count",
         "short_ext_diversity",
         "short_inplace_rewrite_ratio",
+        "short_pos_dh_files_ratio",
+        "short_high_ent_pos_dh_ratio",
+        "short_unseen_high_ent_ratio",
         # Medium
         "med_duration_sec",
         "med_write_ops_per_sec",
@@ -121,16 +127,20 @@ class Config:
         "med_rename_count",
         "med_delete_count",
         "med_ext_diversity",
-        "med_valid_dh",
+        "med_effective_dh",
         # Long
         "long_duration_sec",
-        "long_valid_dh",
+        "long_effective_dh",
         "long_high_entropy_ratio",
         "long_unique_rename",
         "long_unique_delete",
         "long_inplace_rewrite_ratio",
+        "long_pos_dh_files_ratio",
+        "long_high_ent_pos_dh_ratio",
+        "long_unseen_high_ent_ratio",
         # Đổi tên và độ phủ entropy
         "short_appended_suffix_ratio",
+        "long_appended_suffix_ratio",
         "long_rename_convergence_ratio",
         "short_entropy_coverage",
         "short_baseline_coverage",
