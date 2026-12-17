@@ -6,26 +6,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
-
 from ..Profiles import FileSpec, bucket
 
 DEFAULT_METADATA = Path(__file__).resolve().parents[3] / "Data" / "Metadata"
-
-
-def fingerprint(path: Path) -> tuple[int, float, str]:
-    digest = hashlib.sha256()
-    counts = np.zeros(256, dtype=np.int64)
-    with path.open("rb") as stream:
-        while chunk := stream.read(256 * 1024):
-            digest.update(chunk)
-            counts += np.bincount(np.frombuffer(chunk, dtype=np.uint8), minlength=256)
-    length = int(counts.sum())
-    if not length:
-        raise ValueError(f"File rỗng {path}")
-    probabilities = counts[counts > 0] / length
-    entropy = -float(probabilities @ np.log2(probabilities))
-    return length, round(entropy, 6), digest.hexdigest()
 
 
 class ManifestManager:
@@ -75,12 +58,13 @@ class ManifestManager:
 
     @staticmethod
     def record(index: int, root: Path, file: Path, spec: FileSpec) -> dict:
-        length, entropy, digest = fingerprint(file)
+        length = file.stat().st_size
+        if not length:
+            raise ValueError(f"File rỗng {file}")
         return {
             "file_id": index, "root": str(root), "relative_path": file.relative_to(root).as_posix(),
             "group": spec.group, "extension": spec.extension, "target_size_class": spec.size,
             "target_bytes": spec.target_bytes, "size_bytes": length, "size_class": bucket(length),
-            "initial_entropy": entropy, "sha256": digest,
         }
 
     def save(self, params: dict, rows: list[dict]) -> dict:
@@ -93,7 +77,6 @@ class ManifestManager:
         summary = {
             **params, "created_utc": datetime.now(timezone.utc).isoformat(),
             "total_files": len(rows), "total_size_bytes": sum(row["size_bytes"] for row in rows),
-            "mean_entropy": round(sum(row["initial_entropy"] for row in rows) / len(rows), 6),
             "size_mismatches": sum(row["size_class"] != row["target_size_class"] for row in rows),
         }
         for field in ("group", "target_size_class", "size_class"):

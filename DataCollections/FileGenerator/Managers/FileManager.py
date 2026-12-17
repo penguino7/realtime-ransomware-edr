@@ -1,8 +1,10 @@
 import json
+import os
 import secrets
 import shutil
 import stat
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from random import Random
@@ -49,11 +51,47 @@ def _folders(roots: list[Path], layout: str, rng: Random) -> list[tuple[Path, Pa
     return folders + [(root, root) for root in roots]
 
 
+def _build_generators(faker: Faker) -> dict:
+    generators = {
+        "": TextDocumentGenerator(faker),
+        ".txt": TextDocumentGenerator(faker),
+        ".json": StructuredDataGenerator(faker, "json"),
+        ".csv": StructuredDataGenerator(faker, "csv"),
+        ".pdf": PDFDocumentGenerator(faker),
+        ".jpg": ImageFileGenerator(faker, "JPEG"),
+        ".png": ImageFileGenerator(faker, "PNG"),
+        ".zip": ArchiveFileGenerator(faker, "zip"),
+        **{ext: MediaFileGenerator(faker) for ext in EXTENSIONS["media"]},
+    }
+    for group, generator in (("office", OfficeDocumentGenerator), ("code", SourceCodeGenerator),
+                             ("database", DatabaseConfigFileGenerator)):
+        generators.update({ext: generator(faker, ext[1:]) for ext in EXTENSIONS[group]})
+    return generators
+
+
+_WORKER_FAKER: Faker | None = None
+_WORKER_GENERATORS: dict | None = None
+
+
+def _init_worker(locale: str) -> None:
+    global _WORKER_FAKER, _WORKER_GENERATORS
+    _WORKER_FAKER = Faker(locale)
+    _WORKER_GENERATORS = _build_generators(_WORKER_FAKER)
+
+
+def _generate_task(task: tuple[int, Path, Path, object, int]) -> tuple[Path, dict]:
+    index, root, file, spec, item_seed = task
+    _WORKER_FAKER.seed_instance(item_seed)
+    _WORKER_GENERATORS[spec.extension].generate(file, spec.target_bytes)
+    return file, ManifestManager.record(index, root, file, spec)
+
+
 class FileEnvironmentManager:
     REGISTRY_FILENAME = "decoy_registry.json"
 
     def __init__(self, base_dirs: list[Path] | None = None, locale: str = "en_US",
                  metadata_dir: Path = DEFAULT_METADATA):
+        self.locale = locale
         self.faker = Faker(locale)
         self.target_dirs = [_root(d) for d in (base_dirs or get_monitored_directories())]
         self.metadata = ManifestManager(metadata_dir)
@@ -62,20 +100,7 @@ class FileEnvironmentManager:
         self.registry_path = registry_dir / self.REGISTRY_FILENAME
         self.created_files = []
         self.summary = {}
-        self.generators = {
-            "": TextDocumentGenerator(self.faker),
-            ".txt": TextDocumentGenerator(self.faker),
-            ".json": StructuredDataGenerator(self.faker, "json"),
-            ".csv": StructuredDataGenerator(self.faker, "csv"),
-            ".pdf": PDFDocumentGenerator(self.faker),
-            ".jpg": ImageFileGenerator(self.faker, "JPEG"),
-            ".png": ImageFileGenerator(self.faker, "PNG"),
-            ".zip": ArchiveFileGenerator(self.faker, "zip"),
-            **{ext: MediaFileGenerator(self.faker) for ext in EXTENSIONS["media"]},
-        }
-        for group, generator in (("office", OfficeDocumentGenerator), ("code", SourceCodeGenerator),
-                                 ("database", DatabaseConfigFileGenerator)):
-            self.generators.update({ext: generator(self.faker, ext[1:]) for ext in EXTENSIONS[group]})
+        self.generators = _build_generators(self.faker)
 
     def _validate(self, session: str) -> None:
         if self.metadata.manifest(session).exists() or self.metadata.active_roots(session):
@@ -89,15 +114,17 @@ class FileEnvironmentManager:
                 raise ValueError(f"Chọn thư mục trống hoặc cleanup phiên cũ tại {root}")
 
     def populate(self, total_files: int = 300, *, profile: str = "general", size: str = "balanced",
-                 layout: str = "normal", seed: int | None = None, session: str | None = None) -> list[Path]:
+                 layout: str = "normal", seed: int | None = None, session: str | None = None,
+                 workers: int | None = None) -> list[Path]:
         if seed is None:
             seed = secrets.randbits(32)
         if session is None:
             session = datetime.now().strftime(f"{profile}_%Y%m%d_%H%M%S_%f")
         if layout not in LAYOUTS:
             raise ValueError(f"Layout không hợp lệ {layout}")
+        if workers is not None and workers < 1:
+            raise ValueError("Số worker phải dương.")
         rng = Random(seed)
-        self.faker.seed_instance(seed)
         specs = plan(total_files, profile, size, rng)
         self._validate(session)
         extensions = {spec.extension for spec in specs}
@@ -108,33 +135,55 @@ class FileEnvironmentManager:
                     raise ValueError(f"Thiếu {package}. Chạy python -m pip install -r requirements.txt")
         for root in self.target_dirs:
             self.metadata.claim(root, session)
-        destinations = _folders(self.target_dirs, layout, rng)
-        rng.shuffle(destinations)
-        names = ("Báo cáo tháng", "Budget", "Kế hoạch dự án", "IMG", "Notes", "Hợp đồng",
-                 "Profile", "Research", "Tổng hợp chi phí", "Backup", "Số liệu", "Draft")
-        previous = {}
-        rows = []
-        self.created_files.clear()
-        for i, spec in enumerate(specs, 1):
-            root, folder = destinations[(i - 1) % len(destinations)]
-            ext = spec.extension
-            name = f"{rng.choice(names)}_{i:04}{ext}"
-            # Một số file trùng tên ở các thư mục khác nhau.
-            if ext in previous and rng.random() < 0.12 and not (folder / previous[ext]).exists():
-                name = previous[ext]
-            previous[ext] = name
-            file = folder / name
-            file.touch(exist_ok=False)
-            self.generators[ext].generate(file, spec.target_bytes)
-            self.created_files.append(file)
-            rows.append(self.metadata.record(i, root, file, spec))
+        try:
+            destinations = _folders(self.target_dirs, layout, rng)
+            rng.shuffle(destinations)
+            names = ("Báo cáo tháng", "Budget", "Kế hoạch dự án", "IMG", "Notes", "Hợp đồng",
+                     "Profile", "Research", "Tổng hợp chi phí", "Backup", "Số liệu", "Draft")
+            previous = {}
+            planned_names: set[Path] = set()
+            tasks = []
+            for i, spec in enumerate(specs, 1):
+                root, folder = destinations[(i - 1) % len(destinations)]
+                ext = spec.extension
+                name = f"{rng.choice(names)}_{i:04}{ext}"
+                # Một số file trùng tên ở các thư mục khác nhau.
+                if ext in previous and rng.random() < 0.12 and (folder / previous[ext]) not in planned_names:
+                    name = previous[ext]
+                previous[ext] = name
+                file = folder / name
+                planned_names.add(file)
+                item_seed = (seed ^ (i * 0x9E3779B1)) & 0xFFFFFFFF
+                tasks.append((i, root, file, spec, item_seed))
 
-        params = dict(session_id=session, profile=profile, size_profile=size, layout=layout, seed=seed)
-        self.summary = self.metadata.save(params, rows)
-        entries = self._registry()
-        entries.extend(map(str, self.created_files))
-        self._save_registry(entries)
-        return self.created_files
+            worker_count = workers if workers is not None else min(4, os.cpu_count() or 1)
+            self.created_files.clear()
+            rows = []
+            if worker_count > 1 and len(tasks) >= 16:
+                with ProcessPoolExecutor(max_workers=worker_count, initializer=_init_worker,
+                                         initargs=(self.locale,)) as pool:
+                    for file, row in pool.map(_generate_task, tasks, chunksize=4):
+                        self.created_files.append(file)
+                        rows.append(row)
+            else:
+                for index, root, file, spec, item_seed in tasks:
+                    self.faker.seed_instance(item_seed)
+                    self.generators[spec.extension].generate(file, spec.target_bytes)
+                    self.created_files.append(file)
+                    rows.append(self.metadata.record(index, root, file, spec))
+
+            params = dict(session_id=session, profile=profile, size_profile=size, layout=layout, seed=seed)
+            self.summary = self.metadata.save(params, rows)
+            entries = self._registry()
+            entries.extend(map(str, self.created_files))
+            self._save_registry(entries)
+            return self.created_files
+        except BaseException:
+            for root in self.target_dirs:
+                if root.exists():
+                    shutil.rmtree(root, ignore_errors=True)
+                self.metadata.release(root)
+            raise
 
     def _registry(self) -> list[str]:
         if self.registry_path.exists():

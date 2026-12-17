@@ -42,7 +42,7 @@ def main() -> None:
                      seed=args.seed, session=args.session)
     report = manager.get_summary_report()
     print(f"Phiên {report['session_id']} | seed {report['seed']} | {report['total_files']} file "
-          f"| {report['total_size_mb']} MiB | entropy trung bình {report['mean_entropy']:.3f} bit/byte")
+          f"| {report['total_size_mb']} MiB")
     print("Nhóm file", report["group"])
     print("Định dạng", report["breakdown_by_extension"])
     print("Kích thước dự kiến", report["target_size_class"])
