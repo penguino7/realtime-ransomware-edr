@@ -18,6 +18,7 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out
 if (-not (Test-Path $objDir)) { New-Item -ItemType Directory -Path $objDir | Out-Null }
 
 $sourceRelPaths = @(
+    "src\control_server.c",
     "src\driver_listener.c",
     "src\event_queue.c",
     "src\irp_logger.c",

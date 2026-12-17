@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <wchar.h>
 
+#include "control_server.h"
 #include "driver_listener.h"
 #include "event_queue.h"
 #include "irp_logger.h"
@@ -17,6 +18,36 @@ static HANDLE g_hCleanupDoneEvent = NULL;
 static void OnKernelIrpRecord(_In_ const IRP_RECORD *Record, _In_opt_ void *Context)
 {
     EventQueue_Push((EVENT_QUEUE *)Context, Record);
+}
+
+static HRESULT OnControlCommand(
+    _In_ const COMMAND_RECORD *Command,
+    _Out_ ULONG *OutValue,
+    _In_opt_ void *Context)
+{
+    (void)Context;
+    *OutValue = 0;
+
+    switch (Command->CommandType) {
+        case CMD_BLOCK_GID: {
+            HRESULT hr = DriverListener_BlockGid(Command->TargetGroupId);
+            if (SUCCEEDED(hr)) *OutValue = Command->TargetGroupId;
+            return hr;
+        }
+        case CMD_UNBLOCK_GID: {
+            HRESULT hr = DriverListener_UnblockGid(Command->TargetGroupId);
+            if (SUCCEEDED(hr)) *OutValue = Command->TargetGroupId;
+            return hr;
+        }
+        case CMD_QUERY_STATUS: {
+            DWORD drvStatus = 0;
+            HRESULT hr = DriverListener_QueryStatus(&drvStatus);
+            if (SUCCEEDED(hr)) *OutValue = drvStatus;
+            return hr;
+        }
+        default:
+            return E_INVALIDARG;
+    }
 }
 
 static BOOL WINAPI ConsoleCtrlHandler(_In_ DWORD CtrlType)
@@ -146,6 +177,7 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
     EVENT_QUEUE *queue = NULL;
     IRP_LOGGER *logger = NULL;
     PIPE_SERVER *server = NULL;
+    CONTROL_SERVER *control = NULL;
     DWORD status = 0;
     int result = 1;
     HRESULT hr = DriverListener_Connect();
@@ -195,11 +227,21 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
         goto cleanup;
     }
 
+    if (!csvPath) {
+        hr = ControlServer_Start(OnControlCommand, NULL, &control);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[ERROR] Khoi tao Control Pipe that bai (hr=0x%08lX).\n", (ULONG)hr);
+            goto cleanup;
+        }
+    }
+
     wprintf(L"[+] Ket noi thanh cong %ls (Driver status = %lu, V%hu)\n", RANSOM_PORT_NAME, status, version);
     if (logger) wprintf(L"[+] Dang ghi log vao: %ls\n", csvPath);
+    if (control) wprintf(L"[+] Kenh dieu khien san sang tai: %ls\n", AGENT_CONTROL_PIPE_NAME);
     wprintf(L"[*] Nhan Ctrl+C de dung...\n");
     while (DriverListener_IsRunning() &&
-           (server ? PipeServer_IsRunning(server) : IrpLogger_IsRunning(logger))) {
+           (server ? PipeServer_IsRunning(server) : IrpLogger_IsRunning(logger)) &&
+           (!control || ControlServer_IsRunning(control))) {
         DWORD wait = WaitForSingleObject(g_hStopEvent, 500);
         if (wait == WAIT_TIMEOUT) continue;
         if (wait == WAIT_OBJECT_0) result = 0;
@@ -216,6 +258,18 @@ static int RunAgent(_In_opt_z_ const WCHAR *csvPath)
     }
 
 cleanup:
+    // Dừng kênh điều khiển trước khi ngắt kết nối cổng driver.
+    if (control) {
+        CONTROL_SERVER_STATS ctrlStats;
+        HRESULT ctrlHr = ControlServer_Finish(control, &ctrlStats);
+        wprintf(L"[CTRL] Connections=%lu | Commands=%lld | Blocks=%lld | Unblocks=%lld | Errors=%lld\n",
+                ctrlStats.Connections, ctrlStats.CommandsReceived,
+                ctrlStats.BlocksSucceeded, ctrlStats.UnblocksSucceeded, ctrlStats.Errors);
+        if (FAILED(ctrlHr)) {
+            fprintf(stderr, "[ERROR] Control Pipe (hr=0x%08lX).\n", (ULONG)ctrlHr);
+            result = 1;
+        }
+    }
     // Dừng listener trước khi đóng hàng đợi.
     DriverListener_Disconnect();
     if (queue) EventQueue_Close(queue);
