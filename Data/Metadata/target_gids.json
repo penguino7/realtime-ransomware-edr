@@ -1,8 +1,5 @@
 {
   "train": {
-    "benign_backup_long_01": [
-      125
-    ],
     "benign_compile_01": [
       49
     ],
@@ -57,9 +54,6 @@
     "benign_installer_vlc_01": [
       83
     ],
-    "benign_installer_vscode_01": [
-      43
-    ],
     "benign_mixed_01": [
       150
     ],
@@ -102,9 +96,6 @@
     "ransom_cerber_01": [
       13
     ],
-    "ransom_cerber_02": [
-      36
-    ],
     "ransom_conti_01": [
       12
     ],
@@ -128,11 +119,17 @@
     ],
     "ransom_ryuk_01": [
       12
+    ],
+    "ransom_ryuk_02": [
+      53
     ]
   },
   "test": {
     "benign_7zip_test": [
       4
+    ],
+    "benign_backup_long_01": [
+      125
     ],
     "benign_backup_test": [
       71
@@ -162,6 +159,9 @@
     ],
     "benign_installer_other_test": [
       15
+    ],
+    "benign_installer_vscode_01": [
+      43
     ],
     "benign_mixed_long_04": [
       6
@@ -254,6 +254,9 @@
     ],
     "ransom_blackbasta_01": [
       8
+    ],
+    "ransom_cerber_02": [
+      36
     ]
   }
 }
