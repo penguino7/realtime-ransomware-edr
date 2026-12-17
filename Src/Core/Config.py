@@ -13,6 +13,7 @@ class Config:
     # 1. Đường dẫn dự án
     PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
     DATA_DIR: Path = PROJECT_ROOT / "Data"
+    TARGET_GIDS_PATH: Path = DATA_DIR / "Metadata" / "target_gids.json"
     RAW_DATA_DIR: Path = DATA_DIR / "Raw"
     RAW_TEST_DIR: Path = DATA_DIR / "RawTest"
     INTERIM_DATA_DIR: Path = DATA_DIR / "Interim"
@@ -34,31 +35,6 @@ class Config:
             return DataPaths(cls.RAW_TEST_DIR, cls.INTERIM_TEST_DIR,
                              cls.PROCESSED_DATA_DIR / cls.TEST_DATASET_FILENAME)
         raise ValueError("split phải là 'train' hoặc 'test'")
-
-    # GID mặc định theo phiên
-    SESSION_TARGET_GIDS = {
-        "train": {
-            "benign_office_media_01": [7],
-            "ransom_akira_01": [9],
-            "ransom_blackbasta_01": [8],
-            "ransom_cerber_01": [13],
-            "ransom_conti_01": [12],
-            "ransom_jigsaw_01": [48],
-            "ransom_lockbit_01": [36],
-            "ransom_locky_01": [17],
-            "ransom_ryuk_01": [12],
-        },
-        "test": {
-            "benign_browser_test": [14, 34, 38],
-            "benign_dev_test": [8],
-            "benign_installer_other_test": [15],
-            "ransom_babuk_test": [3],
-            "ransom_maze_test": [16],
-            "ransom_phobos_test": [49],
-            "ransom_thanos_test": [18],
-            "ransom_wannacry_test": [18],
-        },
-    }
 
     # 2. Cửa sổ và tick
     N_BASE: int = 10

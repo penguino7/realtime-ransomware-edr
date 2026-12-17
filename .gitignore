@@ -34,7 +34,10 @@ MinifilterPlan.md
 /ThresoldPlan.md
 
 # Dữ liệu huấn luyện & log thu thập
-/Data/
+/Data/*
+!/Data/Metadata/
+/Data/Metadata/*
+!/Data/Metadata/target_gids.json
 /DataCollections/FileGenerator/decoy_registry.json
 *.pml
 *.evtx

@@ -1,3 +1,4 @@
+import json
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -41,7 +42,20 @@ class LogCleaner:
         paths = Config.data_paths(split)
         self.raw_dir = Path(raw_dir) if raw_dir is not None else paths.raw_dir
         self.interim_dir = Path(interim_dir) if interim_dir is not None else paths.interim_dir
-        self.target_gids = Config.SESSION_TARGET_GIDS[split]
+        self.split = split
+
+    @property
+    def target_gids(self) -> dict[str, list[int]]:
+        # Đọc lại khi chạy ô làm sạch
+        path = Config.TARGET_GIDS_PATH
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get(self.split), dict):
+            raise ValueError(f"{path} thiếu mục hợp lệ cho '{self.split}'")
+        targets = data[self.split]
+        for sid, gids in targets.items():
+            if not isinstance(gids, list) or not gids or any(type(g) is not int or g <= 0 for g in gids):
+                raise ValueError(f"{path.name} cần danh sách GID nguyên dương cho {self.split}/{sid}")
+        return targets
 
     def _sessions(self) -> list[tuple[Path, str, int]]:
         sessions = discover_sessions(self.raw_dir)
@@ -120,15 +134,19 @@ class LogCleaner:
             for path, sid, label in sessions:
                 df, stats = self._read(path)
                 before = len(df)
-                # Phiên chưa khai báo giữ mọi GID hợp lệ
                 if sid in targets:
                     gids = set(targets[sid])
                     missing = gids - set(df["gid"].unique())
                     if missing:
                         raise ValueError(f"{sid} thiếu GID đã chọn {sorted(missing)}")
                     df = df[df["gid"].isin(gids)]
-                elif label and df["gid"].nunique() > 1:
-                    warnings.warn(f"{sid} chưa chọn GID mục tiêu, đang giữ tất cả GID hợp lệ.")
+                elif not df.empty:
+                    if df["gid"].nunique() > 1:
+                        raise ValueError(
+                            f"{sid} có nhiều GID. Chọn GID trong mục '{self.split}' "
+                            f"của {Config.TARGET_GIDS_PATH} rồi chạy lại."
+                        )
+                    warnings.warn(f"{sid} chưa khai báo, tự chọn GID duy nhất {df['gid'].iat[0]}.")
                 if df.empty:
                     raise ValueError(f"{sid} không còn sự kiện sau khi lọc")
                 out = Path(staging) / path.relative_to(self.raw_dir)
