@@ -4,6 +4,7 @@ import ntpath
 import os
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from threading import Lock
 from time import perf_counter_ns
 
 from .ControlClient import ControlClient, ControlProtocolError
@@ -12,7 +13,7 @@ from .ProcessTracker import ProcessInfo
 
 log = logging.getLogger(__name__)
 
-RESPONSE_MODES = ("alert", "block", "terminate")
+RESPONSE_MODES = ("alert", "block", "interactive", "terminate")
 
 # Danh sách tiến trình quan trọng không bao giờ được phép chặn hoặc chấm dứt.
 PROTECTED_PROCESSES: frozenset[str] = frozenset({
@@ -110,25 +111,29 @@ class ProcessResponder:
             ControlClient() if mode != "alert" else None
         )
         self._terminate_fn = terminate_fn
+        self._lock = Lock()
         self._blocked_gids: set[int] = set()
 
     @property
     def blocked_gids(self) -> frozenset[int]:
-        return frozenset(self._blocked_gids)
+        with self._lock:
+            return frozenset(self._blocked_gids)
 
     def reset(self) -> None:
-        self._blocked_gids.clear()
+        with self._lock:
+            self._blocked_gids.clear()
 
     def close(self) -> None:
         if self._owns_client and self._control is not None:
             self._control.close()
 
     def _check_protected(
-        self, prediction: Prediction, processes: Sequence[ProcessInfo]
+        self, prediction: Prediction | None, processes: Sequence[ProcessInfo]
     ) -> str | None:
-        pred_name = (prediction.process_name or "").strip().lower()
-        if pred_name in self._protected:
-            return f"protected_process:{pred_name}"
+        if prediction is not None:
+            pred_name = (prediction.process_name or "").strip().lower()
+            if pred_name in self._protected:
+                return f"protected_process:{pred_name}"
         for proc in processes:
             if proc.pid == self._self_pid:
                 return f"self_pid:{proc.pid}"
@@ -141,6 +146,45 @@ class ProcessResponder:
         if self._terminate_fn is not None:
             return bool(self._terminate_fn(pid, expected_name))
         return _terminate_pid_windows(pid, expected_name, self._protected, self._self_pid)
+
+    def terminate_group(
+        self, gid: int, processes: Sequence[ProcessInfo]
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Lớp 2: Chấm dứt các PID còn sống thuộc cây GID sau khi đã kiểm tra an toàn."""
+        protected_reason = self._check_protected(None, processes)
+        if protected_reason is not None:
+            log.warning("Từ chối chấm dứt cây GID=%d vì lý do an toàn (%s).", gid, protected_reason)
+            return (), ()
+
+        live_candidates: dict[int, str] = {}
+        for proc in processes:
+            if proc.status != "EXITED" and proc.pid > 4 and proc.pid != self._self_pid:
+                live_candidates[proc.pid] = proc.process_name
+
+        terminated: list[int] = []
+        failed: list[int] = []
+        for pid, name in live_candidates.items():
+            if self._terminate_pid(pid, name):
+                terminated.append(pid)
+            else:
+                failed.append(pid)
+        return tuple(terminated), tuple(failed)
+
+    def unblock_group(self, gid: int) -> bool:
+        """Gửi CMD_UNBLOCK_GID để mở lại I/O cho GID đang bị khóa tại Minifilter."""
+        if self._control is None:
+            return False
+        try:
+            res = self._control.unblock_gid(gid)
+        except (OSError, ControlProtocolError, ValueError) as exc:
+            log.error("Không thể gửi CMD_UNBLOCK_GID cho GID=%d: %s", gid, exc)
+            return False
+        if not res.ok:
+            log.error("CMD_UNBLOCK_GID cho GID=%d thất bại (hr=0x%08X).", gid, res.status & 0xFFFFFFFF)
+            return False
+        with self._lock:
+            self._blocked_gids.discard(gid)
+        return True
 
     def respond(
         self,
@@ -171,7 +215,8 @@ class ProcessResponder:
             )
 
         # Lớp 1: Luôn khóa I/O toàn bộ cây tiến trình tại Minifilter Driver trước tiên.
-        blocked = gid in self._blocked_gids
+        with self._lock:
+            blocked = gid in self._blocked_gids
         block_status: int | None = 0 if blocked else None
         if not blocked and self._control is not None:
             try:
@@ -179,7 +224,8 @@ class ProcessResponder:
                 block_status = res.status
                 blocked = res.ok
                 if blocked:
-                    self._blocked_gids.add(gid)
+                    with self._lock:
+                        self._blocked_gids.add(gid)
                 else:
                     log.error(
                         "CMD_BLOCK_GID cho GID=%d thất bại (hr=0x%08X).",
@@ -188,27 +234,19 @@ class ProcessResponder:
             except (OSError, ControlProtocolError) as exc:
                 log.error("Không thể gửi CMD_BLOCK_GID cho GID=%d: %s", gid, exc)
 
-        # Lớp 2: Ở chế độ terminate, tiếp tục chấm dứt mọi PID đang sống thuộc cây GID.
-        terminated: list[int] = []
-        failed: list[int] = []
+        # Lớp 2: Ở chế độ terminate, tự động chấm dứt mọi PID đang sống thuộc cây GID.
+        terminated: tuple[int, ...] = ()
+        failed: tuple[int, ...] = ()
         if self.mode == "terminate":
-            live_candidates: dict[int, str] = {}
-            for proc in processes:
-                if proc.status != "EXITED" and proc.pid > 4 and proc.pid != self._self_pid:
-                    live_candidates[proc.pid] = proc.process_name
-            for pid, name in live_candidates.items():
-                if self._terminate_pid(pid, name):
-                    terminated.append(pid)
-                else:
-                    failed.append(pid)
+            terminated, failed = self.terminate_group(gid, processes)
 
         return ResponseAction(
             mode=self.mode,
             gid=gid,
             blocked=blocked,
             block_status=block_status,
-            terminated_pids=tuple(terminated),
-            failed_pids=tuple(failed),
+            terminated_pids=terminated,
+            failed_pids=failed,
             skipped_reason=None,
             latency_ms=(perf_counter_ns() - start_ns) / 1_000_000,
         )
