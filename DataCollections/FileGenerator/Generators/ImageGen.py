@@ -11,17 +11,17 @@ from .Base import BaseFileGenerator
 
 def picture(rng, target: int, fmt: str = "JPEG") -> BytesIO:
     # Cảnh màu tổng hợp có nhiễu hạt, điều chỉnh theo dung lượng đã nén.
-    pixels = target / (2.45 if fmt == "PNG" else 0.68)
+    pixels = target / (3.18 if fmt == "PNG" else 0.51)
     source = np.random.default_rng(rng.getrandbits(64))
-    colors = source.integers(32, 224, (5, 7, 3), dtype=np.uint8)
+    colors = (source.integers(32, 224, (5, 7, 3), dtype=np.uint8) * 0.74).astype(np.uint8)
     for _ in range(3):
         width = max(12, int(sqrt(pixels * 1.5)))
         height = max(8, width * 2 // 3)
-        base = Image.fromarray(colors).resize((width, height), Image.Resampling.BICUBIC)
-        noise = source.integers(0, 64, (height, width, 3), dtype=np.uint8)
-        data = np.asarray(base.point(lambda v: int(v * 0.74))) + noise
+        base = Image.fromarray(colors).resize((width, height), Image.Resampling.BILINEAR)
+        arr = np.asarray(base).copy()
+        arr += (np.frombuffer(source.bytes(height * width * 3), dtype=np.uint8) & 63).reshape(height, width, 3)
         output = BytesIO()
-        Image.fromarray(data).save(output, format=fmt, quality=91, compress_level=1)
+        Image.fromarray(arr).save(output, format=fmt, quality=91, compress_level=1)
         actual = output.tell()
         output.seek(0)
         if 0.8 * target < actual < 1.2 * target:

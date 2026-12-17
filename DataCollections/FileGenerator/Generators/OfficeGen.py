@@ -1,7 +1,7 @@
 import re
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import docx
 import openpyxl
@@ -26,13 +26,14 @@ class OfficeDocumentGenerator(BaseFileGenerator):
         build = {"docx": self._word, "xlsx": self._excel, "pptx": self._slides}
         buffer = BytesIO()
         build[self.doc_type](photo).save(buffer)
-        # Giữ hash ổn định khi tạo lại cùng seed.
-        with ZipFile(buffer) as source, ZipFile(file_path, "w") as dest:
+        # Giữ hash ổn định khi tạo lại cùng seed; ảnh media đã nén sẵn nên dùng ZIP_STORED.
+        with ZipFile(buffer) as source, ZipFile(file_path, "w", compression=ZIP_DEFLATED, compresslevel=1) as dest:
             for name in source.namelist():
                 content = source.read(name)
                 if name == "docProps/core.xml":
                     content = re.sub(rb"\d{4}-\d\d-\d\dT[\d:.]+Z", b"2025-01-01T00:00:00Z", content)
-                dest.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
+                ctype = ZIP_STORED if "/media/" in name else ZIP_DEFLATED
+                dest.writestr(ZipInfo(name), content, compress_type=ctype)
 
     def _word(self, photo):
         doc = docx.Document()

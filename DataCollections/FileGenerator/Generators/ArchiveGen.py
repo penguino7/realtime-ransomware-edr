@@ -34,13 +34,20 @@ class ArchiveFileGenerator(BaseFileGenerator):
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
         if target_bytes and ext == "zip":
+            import numpy as np
             from .ImageGen import picture
 
             with zipfile.ZipFile(file_path, "w") as archive:
                 notes = "\n".join(self.faker.paragraphs(nb=5)).encode()
                 archive.writestr(zipfile.ZipInfo("Notes.txt"), notes, zipfile.ZIP_DEFLATED)
-                photo = picture(self.faker.random, max(900, target_bytes - len(notes)))
-                archive.writestr(zipfile.ZipInfo("Photos/Preview.jpg"), photo.getbuffer())
+                preview_target = min(max(900, target_bytes - len(notes)), 65_536)
+                photo = picture(self.faker.random, preview_target)
+                photo_bytes = photo.getvalue()
+                archive.writestr(zipfile.ZipInfo("Photos/Preview.jpg"), photo_bytes)
+                remaining = target_bytes - len(notes) - len(photo_bytes) - 512
+                if remaining > 0:
+                    payload = np.random.default_rng(self.faker.random.getrandbits(64)).bytes(remaining)
+                    archive.writestr(zipfile.ZipInfo("Backup/data.bin"), payload, zipfile.ZIP_STORED)
         elif ext in ("tar", "gz", "tar.gz"):
             self._generate_tar_archive(file_path)
         else:

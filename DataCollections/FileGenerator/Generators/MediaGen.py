@@ -23,21 +23,25 @@ class MediaFileGenerator(BaseFileGenerator):
             audio.setparams((1, 2, rate, 0, "NONE", "NONE"))
             remaining = (target - 44) // 2
             while remaining > 0:
-                n = min(rate // 2, remaining)
+                n = min(rate * 4, remaining)
                 hz = self.faker.random.choice((262, 294, 330, 349, 392, 440, 494))
-                phase = np.arange(n) * 2 * np.pi * hz / rate
-                samples = (np.sin(phase) + 0.25 * np.sin(2 * phase)) * np.hanning(n)
-                audio.writeframesraw((samples * 12000).astype("<i2").tobytes())
+                phase = np.arange(n, dtype=np.float32) * (2.0 * np.pi * hz / rate)
+                samples = (np.sin(phase) + 0.25 * np.sin(2.0 * phase)) * np.hanning(n).astype(np.float32)
+                audio.writeframesraw((samples * 12000.0).astype("<i2").tobytes())
                 remaining -= n
 
     def _video(self, path: Path, target: int) -> None:
         from imageio_ffmpeg import get_ffmpeg_exe
 
-        resolution = self.faker.random.choice(("480x270", "640x360", "720x400"))
+        if target >= 2_000_000:
+            resolution, fps = "1280x720", 30
+        else:
+            resolution = self.faker.random.choice(("480x270", "640x360", "720x400"))
+            fps = 15
         command = [
             get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
-            "-f", "lavfi", "-i", f"testsrc2=size={resolution}:rate=15",
-            "-c:v", "mpeg4", "-q:v", "3", "-threads", "1", "-bitexact",
+            "-f", "lavfi", "-i", f"testsrc2=size={resolution}:rate={fps}",
+            "-c:v", "mpeg4", "-q:v", "1", "-g", "1", "-threads", "0",
             "-t", "300", "-fs", str(target), str(path),
         ]
         subprocess.run(command, check=True, timeout=120,
