@@ -43,6 +43,7 @@ class RealtimeEngine:
             short, medium, long, sample_id=self.sample_id,
             gid=int(io["gid"]), process_name=name, tick_index=index,
         )
+        tick["modified_file_count"] = int(long.get("modified_file_count", 0))
         return self.predictor.predict_tick(tick)
 
     def stream(self, client: PipeClient | None = None) -> Iterator[Prediction]:

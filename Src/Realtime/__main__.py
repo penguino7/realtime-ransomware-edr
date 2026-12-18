@@ -157,7 +157,11 @@ def main() -> None:
         help="Gửi lệnh gỡ chặn một GID qua kênh điều khiển rồi thoát.",
     )
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s.%(msecs)03d %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
 
     if args.unblock is not None:
         sys.exit(_run_unblock(args.unblock))
@@ -200,11 +204,13 @@ def main() -> None:
             if result.notify:
                 processes = engine.tracker.get_processes(result.gid)
                 logging.warning(
-                    "Xác nhận nghi vấn ransomware | GID=%d | tick=%d | score=%.4f | %s",
-                    result.gid, result.tick_index, result.score, _format_processes(processes),
+                    "Xác nhận nghi vấn ransomware | GID=%d | tick=%d | score=%.4f | elapsed=%.2fs | modified_files=%d | %s",
+                    result.gid, result.tick_index, result.score,
+                    result.elapsed_sec, result.modified_files, _format_processes(processes),
                 )
                 action = responder.respond(result, processes)
                 if action.mode != "alert":
+                    total_reaction = result.elapsed_sec + action.latency_ms / 1000.0
                     if action.skipped_reason:
                         logging.warning(
                             "Bỏ qua chặn GID=%d | lý do=%s | %.2f ms",
@@ -212,16 +218,17 @@ def main() -> None:
                         )
                     elif action.mode == "interactive":
                         logging.warning(
-                            "Phản ứng [interactive] | GID=%d | kernel_blocked=%s | %.2f ms",
-                            action.gid, action.blocked, action.latency_ms,
+                            "Phản ứng [interactive] | GID=%d | kernel_blocked=%s | latency=%.2f ms | total_reaction=%.2fs",
+                            action.gid, action.blocked, action.latency_ms, total_reaction,
                         )
                         if action.blocked and prompt_worker is not None:
                             prompt_worker.enqueue(result, processes)
                     else:
                         logging.warning(
-                            "Phản ứng [%s] | GID=%d | kernel_blocked=%s | killed=%s | failed=%s | %.2f ms",
+                            "Phản ứng [%s] | GID=%d | kernel_blocked=%s | killed=%s | failed=%s | latency=%.2f ms | total_reaction=%.2fs",
                             action.mode, action.gid, action.blocked,
-                            list(action.terminated_pids), list(action.failed_pids), action.latency_ms,
+                            list(action.terminated_pids), list(action.failed_pids),
+                            action.latency_ms, total_reaction,
                         )
     except KeyboardInterrupt:
         logging.info("Đã dừng theo dõi.")

@@ -21,6 +21,8 @@ class Prediction:
     confirmed: bool
     notify: bool
     inference_ms: float
+    elapsed_sec: float = 0.0
+    modified_files: int = 0
 
 
 class Predictor:
@@ -94,6 +96,8 @@ class Predictor:
         gid, index = int(tick["gid"]), int(tick["tick_index"])
         score, inference_ms = self._score(tick)
         detection = self._rule.update(sample_id, gid, index, score)
+        elapsed_sec = max(0.0, float(tick.get("long_duration_sec", 0.0)))
+        modified_files = max(0, int(tick.get("modified_file_count", 0)))
         return Prediction(
             sample_id=sample_id,
             gid=gid,
@@ -105,4 +109,6 @@ class Predictor:
             confirmed=detection.confirmed,
             notify=detection.notify,
             inference_ms=inference_ms,
+            elapsed_sec=elapsed_sec,
+            modified_files=modified_files,
         )
