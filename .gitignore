@@ -38,17 +38,22 @@ MinifilterPlan.md
 !/Data/Metadata/
 /Data/Metadata/*
 !/Data/Metadata/target_gids.json
+!/Data/Processed/
+/Data/Processed/*
+!/Data/Processed/dataset.csv
+!/Data/Processed/test_dataset.csv
 /DataCollections/FileGenerator/decoy_registry.json
 *.pml
 *.evtx
 
-# Trọng số mô hình ML (Giữ cấu trúc bằng .gitkeep)
+# Trọng số mô hình ML (chỉ theo dõi mô hình chính thức)
 Models/*
 !Models/.gitkeep
 *.pkl
 *.joblib
 *.onnx
 *.pt
+!Models/random_forest.joblib
 
 # OS Metadata
 Thumbs.db
